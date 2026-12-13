@@ -1,0 +1,4 @@
+# Build tools only; not required on the target Windows servers.
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.9
+pefile==2024.8.26
