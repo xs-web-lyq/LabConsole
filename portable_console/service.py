@@ -146,7 +146,7 @@ def handle(service, owner, body, session_id, auth_id, client_pid=None):
         return service.dispatch_session(owner, body, session_id, auth_id, client_pid)
 
 
-def run(folder, pipe=PIPE):
+def run(folder, pipe=PIPE, *, migration=None):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, handlers=[RotatingFileHandler(folder/"console.log", maxBytes=512*1024, backupCount=2, encoding="utf-8")])
@@ -157,7 +157,7 @@ def run(folder, pipe=PIPE):
     from portable_console.monitor_service import MonitorService
     from portable_console.host_guard import HostGuard
     with HostGuard(folder,pipe):
-        service = MonitorService(folder, socket.gethostname())
+        service = MonitorService(folder, socket.gethostname(), migration=migration)
         try:
             ready = threading.Event()
             thread = threading.Thread(target=serve, args=(service, pipe, ready, handle, True, True), daemon=True)
@@ -167,6 +167,10 @@ def run(folder, pipe=PIPE):
             last_report_tick = 0
             last_snapshot_tick = 0
             while thread.is_alive():
+                if migration:
+                    from portable_console.live_migration import active_key, pending, restart_requested
+                    if restart_requested(folder) or (active_key(folder.parents[1]) != migration and not pending(folder)):
+                        return
                 dirty=service.dirty.is_set()
                 service.dirty.clear()
                 try:

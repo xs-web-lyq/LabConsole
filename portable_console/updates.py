@@ -173,21 +173,34 @@ def install(expected, digest):
     from portable_console.platform import admin, prepare_data, write_protected_file
     if not admin() or not getattr(sys, "frozen", False) or version(expected) <= version(VERSION):
         raise UpdateError("仅能从正式版以管理员权限安装更高版本。")
-    require_idle()
+    from portable_console.live_migration import active_key
+    from portable_console.platform import data_dir, known_folder, validate_protected_tree
+    key=active_key(data_dir())
+    if not key:
+        require_idle()
     manifest = latest()
     if manifest["version"] != expected or manifest["sha256"] != digest:
         raise UpdateError("发布版本发生变化，请重新检查。")
     data = download(manifest)
-    require_idle()
-    root = prepare_data()
+    if key:
+        root=data_dir()
+        validate_protected_tree(root,known_folder(0x23)/"LabConsole")
+    else:
+        require_idle()
+        root=prepare_data()
+    if key!=active_key(root):
+        raise UpdateError("本机账本已切换，请重新检查更新。")
     target = root/("signed-update-"+uuid.uuid4().hex+".exe")
     write_protected_file(target, data)
     try:
         if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
             raise UpdateError("安装文件复核失败。")
-        require_idle()
+        if not key:
+            require_idle()
+        elif active_key(root)!=key:
+            raise UpdateError("迁移标记改变，已取消更新。")
         env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
-        subprocess.run([str(target), "--setup-host"], cwd=root, env=env, check=True)
+        subprocess.run([str(target), "--migrate-live" if key else "--setup-host"], cwd=root, env=env, check=True)
         if hashlib.sha256(installed_path(manifest).read_bytes()).hexdigest() != digest:
             raise UpdateError("安装后版本复核失败。")
     finally:

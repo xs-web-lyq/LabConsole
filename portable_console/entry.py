@@ -4,6 +4,20 @@ from pathlib import Path
 
 
 def main():
+    if sys.argv[1:]==["--migrate-live"]:
+        from portable_console.live_migration import migrate
+        result=migrate()
+        from tkinter import messagebox
+        messagebox.showinfo("运行中迁移完成",
+            f"已核对并归档 {result['rows']} 条旧登记。原账本保留，旧后台未停止。\n"
+            "请只在新版登记。原有任务无需重启，未能确认的批次请在“批次与归档”中核对。")
+        return 0
+    if len(sys.argv)==3 and sys.argv[1]=="--live-host":
+        from portable_console.live_migration import host
+        host(sys.argv[2])
+        return 0
+    if any(flag in sys.argv for flag in ("--migrate-live","--live-host")) and "--gate" not in sys.argv:
+        raise ValueError("迁移参数不能与其他模式混用")
     if "--legacy-recovery" in sys.argv and any(flag in sys.argv for flag in
             ("--gate", "--gate-target", "--gate-elevated", "--gate-cwd", "--gate-grant", "--usage-group-keeper")):
         raise ValueError("恢复命令不能与内部程序启动参数混用")
@@ -66,7 +80,15 @@ def main():
         if not args.test_data and not admin():
             raise PermissionError("正式本机服务需要管理员或 SYSTEM 权限")
         from portable_console.service import run
-        run(args.test_data or data_dir(), args.pipe)
+        from portable_console.live_migration import active_key, valid_key
+        if args.test_data and (args.test_data/"import.json").is_file() and args.test_data.parent.name=="passive":
+            # The isolated verifier can exercise the same migration lifecycle
+            # with a temporary ledger and its own private test pipe.
+            run(args.test_data,args.pipe,migration=valid_key(args.test_data.name))
+        elif not args.test_data and active_key():
+            raise ValueError("本机已迁移，请使用独立旁路后台，禁止启动旧账本。")
+        else:
+            run(args.test_data or data_dir(),args.pipe)
     elif args.settings or args.smoke_settings:
         if not args.smoke_settings and not admin():
             raise PermissionError("查看本机服务设置需要管理员权限")
@@ -89,7 +111,7 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except Exception as exc:
-        if "--host" in sys.argv or "--usage-group-keeper" in sys.argv:
+        if "--host" in sys.argv or "--live-host" in sys.argv or "--usage-group-keeper" in sys.argv:
             import logging
             logging.exception("本机控制台服务异常")
         else:

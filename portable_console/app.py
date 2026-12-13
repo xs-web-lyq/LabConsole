@@ -9,7 +9,7 @@ from tkinter import ttk, messagebox
 from agent.ipc import call
 from local_usage.app import App as LedgerApp
 from local_usage.store import TZ, stamp
-from portable_console import autostart
+from portable_console import autostart, live_migration
 from portable_console.platform import PIPE, elevated, data_dir, asset, apply_icon
 from portable_console.version import VERSION
 from portable_console.platform import helper_exit_code
@@ -48,6 +48,7 @@ def compatible_backend(version):
         "2.5.11": ("2.5.10", "2.5.9"),
         "2.6.1": ("2.6.0",),
         "2.6.2": ("2.6.0", "2.6.1"),
+        "2.6.3": ("2.6.0", "2.6.1", "2.6.2"),
     }
     # 2.6 introduces a separate passive accounting protocol. Older backends are
     # readable for historical reports but must not be treated as this service.
@@ -311,7 +312,7 @@ class ConsoleApp(LedgerApp):
         if not self._reports_ready():
             return
         if not self.solver_mode:
-            messagebox.showinfo("批次与归档", "当前后台只提供旧版登记。可以结束旧登记、预览或导出旧月报。请在计算空闲时更新后台以启用批次归档。", parent=self.root)
+            messagebox.showinfo("批次与归档", "当前后台只提供旧版登记。可以结束旧登记、预览或导出旧月报。2.5 版可从首页点“运行中迁移”启用批次归档，无需等待算例结束。", parent=self.root)
             return
         previous = getattr(self, "solver_usage_window", None)
         view = open_solver_usage(self)
@@ -335,7 +336,7 @@ class ConsoleApp(LedgerApp):
         if not self.solver_mode:
             if period == "month":
                 return self.export() if export else self.preview_report()
-            messagebox.showinfo("周报预览", "当前后台仅支持旧口径月报。请在计算空闲时使用“修复 / 更新服务”启用纯求解周报。", parent=self.root)
+            messagebox.showinfo("周报预览", "当前后台仅支持旧口径月报。2.5 版可从首页选择“运行中迁移”启用纯求解周报。", parent=self.root)
             return
         view = open_solver_usage(self)
         view.tabs.select(view.report_tab)
@@ -359,6 +360,7 @@ class ConsoleApp(LedgerApp):
         self.banner_text = tk.Label(texts, text="", bg=BLUE_SOFT, fg=MUTED, font=(FONT,9), anchor="w", justify="left", wraplength=860)
         self.banner_text.pack(fill="x", pady=(2,0))
         self.banner_buttons = {}
+        self.migration_button = ttk.Button(self.banner, text="运行中迁移", command=self.migrate_live)
         self.banner_parts = [self.banner, self.banner_icon, texts, self.banner_title, self.banner_text]
 
     def set_gate_banner(self, info, registered):
@@ -391,11 +393,22 @@ class ConsoleApp(LedgerApp):
             text = ("旧记录可能包含准备和加载时间；当前只读查看。请使用左侧“修复 / 更新服务”后使用新登记、归档和批次确认；历史月报保留原口径。"
                     if getattr(self, "old_backend_readonly", False) else
                     "可继续开始使用和结束旧版登记，旧口径可能包含准备和加载。请使用左侧“修复 / 更新服务”；新版归档、求解统计和人工确认在更新后使用，历史月报保留原口径。")
+        offer_migration = (getattr(self,"pipe",None)==PIPE and
+                           (str(getattr(self,"backend_version","")).startswith("2.5") or
+                            (info.get("unavailable") and (data_dir()/"runtime").is_dir())))
+        if hasattr(self,"migration_button"):
+            if offer_migration:
+                title="旧版登记可在线迁移 · 计算照常运行"
+                text="请暂停在旧窗口登记。迁移将保留历史和旧月报，已核实的任务按原人接续。"+(
+                    "检测到旧启动规则，请管理员核对。" if info.get("enabled") or info.get("needs_recovery") else "")
+                self.migration_button.pack(side="right",padx=(12,0))
+            else:
+                self.migration_button.pack_forget()
         for part in self.banner_parts:
             part.configure(bg=bg)
         self.banner_icon.configure(text=glyph, fg=fg)
         self.banner_title.configure(text=title)
-        self.banner_text.configure(text=text, wraplength=600 if tone in self.banner_buttons else 860)
+        self.banner_text.configure(text=text, wraplength=600 if offer_migration or tone in self.banner_buttons else 860)
         for key, button in self.banner_buttons.items():
             if key == tone:
                 button.pack(side="right", padx=(12,0))
@@ -523,6 +536,9 @@ class ConsoleApp(LedgerApp):
 
     def update_action_state(self):
         committing = self.mutating or self.pending_mutation is not None
+        if hasattr(self,"migration_button"):
+            self.migration_button.configure(state="disabled" if committing or self.setup_running else "normal")
+        committing = committing or getattr(self,"setup_running",False)
         ready = self.connected and not committing and not getattr(self, "awaiting_readback", False) and not getattr(self, "old_backend_readonly", False)
         modern = getattr(self, "solver_mode", False)
         can_start = not self.registered and (modern or not getattr(self, "legacy_pending", False))
@@ -534,6 +550,9 @@ class ConsoleApp(LedgerApp):
                 widget.configure(state="disabled" if self.registered or not ready else "normal")
 
     def request(self, body, success, mutation=False, failure=None):
+        if mutation and getattr(self,"setup_running",False):
+            self.status.set("服务切换中，登记未提交。请完成后重试。")
+            return
         if self.busy:
             if mutation and not self.mutating and self.pending_mutation is None:
                 self.pending_mutation = (dict(body), success, failure)
@@ -588,7 +607,17 @@ class ConsoleApp(LedgerApp):
                 # running Jobs can take longer than the ordinary five seconds.
                 # Mutation deadlines and their no-replay rule stay unchanged.
                 options = {"timeout_ms": 30000} if body.get("action") in ("list", "solver_list", "solver_report", "solver_export", "solver_csv") and not mutation else {}
-                result, error = call(self.pipe, body, expected_server_root=data_dir()/"runtime" if self.pipe == PIPE else None, **options), None
+                pipe=self.pipe
+                if pipe in (PIPE,live_migration.PIPE):
+                    active=live_migration.active_key()
+                    if pipe==live_migration.PIPE and not active:
+                        raise PermissionError("迁移标记缺失，已禁止回退旧库")
+                    if pipe==PIPE and active:
+                        if body.get("action")!="list" or mutation:
+                            raise ValueError("后台已切换，请先刷新登记列表。")
+                        pipe=live_migration.PIPE
+                        self.pipe=pipe
+                result, error = call(pipe, body, expected_server_root=data_dir()/"runtime" if pipe in (PIPE,live_migration.PIPE) else None, **options), None
             except Exception as exc:
                 result = None
                 connection_failed=not isinstance(exc,ValueError)
@@ -835,7 +864,8 @@ class ConsoleApp(LedgerApp):
             try:
                 if self.setup_running:
                     raise updates.UpdateError("后台正在更新，请稍后重试。")
-                updates.require_idle()
+                if not live_migration.active_key():
+                    updates.require_idle()
                 handle = elevated(["--install-update", release["version"], release["sha256"]])
             except Exception as exc:
                 note.set(str(exc))
@@ -869,7 +899,8 @@ class ConsoleApp(LedgerApp):
             elif updates.version(release["version"]) <= updates.version(VERSION):
                 note.set("当前已是最新正式版。")
             else:
-                note.set(f"发现新版 {release['version']}，发布签名已核验。\n安装需要管理员确认。计算或批处理期间将暂缓安装。")
+                note.set(f"发现新版 {release['version']}，发布签名已核验。\n安装需要管理员确认。"+(
+                    "仅更新旁路后台，计算继续运行。" if self.pipe==live_migration.PIPE else "原位更新将在计算空闲后进行。"))
                 ttk.Button(body, text="一键更新", command=lambda: install(release)).pack(side="left")
 
         dialog.protocol("WM_DELETE_WINDOW", close)
@@ -877,7 +908,33 @@ class ConsoleApp(LedgerApp):
         threading.Thread(target=worker, daemon=True).start()
         dialog.after(150, poll)
 
+    def migrate_live(self):
+        if self.setup_running or self.mutating or self.pending_mutation is not None:
+            self.status.set("请先等待本次登记或后台操作完成。")
+            return
+        if not messagebox.askyesno("运行中迁移", (
+                "请让所有人暂停在旧控制台登记，迁移成功后只使用新版。旧窗口后续改动不会自动合并。\n\n"
+                "系统将复制并核对旧账本，旧登记移入归档。已核实的任务继续按原人统计，未知时段待核实。"
+                "只清理可确认属于本工具的旧启动拦截。\n\n"
+                "不关闭 Fluent、Python、Workbench 或旧后台。是否开始迁移？"),parent=self.root):
+            return
+        try:
+            self.setup_running=True
+            self.live_setup=True
+            self.setup_auto=False
+            self.update_action_state()
+            self.status.set("正在核对旧登记并准备独立统计后台，计算可以继续…")
+            self.setup_handle=elevated(["--migrate-live"])
+            self.root.after(500,self.poll_setup)
+        except Exception as exc:
+            self.setup_running=self.live_setup=False
+            self.update_action_state()
+            self.status.set("迁移未启动，原服务保持运行。")
+            messagebox.showerror("迁移未启动",str(exc),parent=self.root)
+
     def setup(self, auto=False):
+        if not auto and getattr(self,"pipe",None)==PIPE and str(getattr(self,"backend_version","")).startswith("2.5"):
+            return self.migrate_live()
         if self.setup_running:
             messagebox.showinfo("正在修复", "请完成 Windows 管理员确认，并留意新弹出的修复结果窗口。")
             return
@@ -885,7 +942,8 @@ class ConsoleApp(LedgerApp):
         self.setup_attempted = True
         try:
             from portable_console.updates import require_idle
-            require_idle()
+            if not live_migration.active_key():
+                require_idle()
             self.setup_running=True
             self.status.set("请在 Windows 管理员确认窗口选择“是”；正在准备服务…")
             self.root.update_idletasks()
@@ -910,6 +968,16 @@ class ConsoleApp(LedgerApp):
         self.setup_handle.Close()
         self.setup_handle=None
         self.setup_running=False
+        if getattr(self,"live_setup",False):
+            self.live_setup=False
+            if live_migration.active_key():
+                self.pipe=live_migration.PIPE
+                self.connected=False
+            self.status.set("迁移已完成，正在连接新后台…" if not code else "请查看管理员窗口的提示，核对后可重试。")
+            self.update_action_state()
+            self.update_autostart()
+            self.refresh()
+            return
         release = getattr(self, "pending_release", None)
         self.pending_release = None
         if release:
@@ -951,7 +1019,7 @@ class ConsoleApp(LedgerApp):
         if info.get("unavailable"):
             detail = "本机服务未连接，暂时无法确认旧门禁状态。"
         elif any(info.get(k) for k in ("needs_recovery", "enabled", "stale")):
-            detail = "发现旧版启动规则或残留。请在计算空闲后由管理员核对，再使用“修复 / 更新服务”清理本工具的旧规则。"
+            detail = "发现旧版启动规则或残留。请管理员核对后使用“修复 / 更新服务”。2.5 版可以在计算期间迁移。"
         else:
             detail = "未发现本工具记录的旧拦截规则。"
         state = "状态待核实" if "registered" not in data else "已登记" if registered else "未登记"
@@ -1027,12 +1095,8 @@ def focus_existing():
 
 
 def run(pipe=PIPE, smoke=False, auto_setup=True, capture_path=None):
-    if not smoke:
-        import win32gui
-        old_versions = ("2.2", "2.3", "2.4", "2.5", *(f"2.5.{number}" for number in range(1, 12)))
-        if any(win32gui.FindWindow(None, "研算 · 服务器控制台 "+version) for version in old_versions if version != VERSION):
-            messagebox.showinfo("升级前请退出旧版窗口", f"请先在旧版控制台的托盘菜单选择“退出控制台”，再打开 {VERSION}。\n\n退出旧版窗口不会停止计算。这样可避免两个版本同时修复后台、互相覆盖服务。")
-            return
+    if not smoke and pipe==PIPE and live_migration.active_key():
+        pipe=live_migration.PIPE
     if not smoke and focus_existing():
         return
     if not smoke:

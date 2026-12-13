@@ -53,6 +53,11 @@ def ensure_runtime():
 
 def setup_host():
     from portable_console.updates import require_idle
+    from portable_console.live_migration import active_key, migrate
+    if getattr(sys,"frozen",False) and active_key():
+        migrate()
+        digest=hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
+        return known_folder(0x23)/"LabConsole"/"runtime"/digest[:16]/"LabConsole.exe"
     require_idle()
     try:
         root, target = ensure_runtime()

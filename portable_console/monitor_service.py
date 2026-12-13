@@ -37,8 +37,13 @@ def backup_before_migration(folder):
 
 
 class MonitorService(LocalService):
-    def __init__(self,folder,server_name,boot=None,scanner=None,clock=time.time,observer_factory=None,monitor_factory=None):
+    def __init__(self,folder,server_name,boot=None,scanner=None,clock=time.time,observer_factory=None,monitor_factory=None,*,migration=None):
         folder=Path(folder)
+        self.migration=migration
+        self.imported_rows=None
+        if migration:
+            from portable_console.live_migration import validate_import
+            info=validate_import(folder,migration)
         folder.mkdir(parents=True,exist_ok=True)
         self.backup=backup_before_migration(folder)
         super().__init__(folder,server_name)
@@ -50,6 +55,12 @@ class MonitorService(LocalService):
         self.lock=threading.RLock()
         self.tracker=self  # Legacy IPC lock adapter; no EntriesTracker/Job exists.
         self.ledger=SolverLedger(self.store,self.boot,clock)
+        if migration:
+            from portable_console.live_migration import finish_import
+            self.imported_rows=finish_import(self,info)
+            if scanner is None:
+                from portable_console.passive_monitor import PassiveScanner
+                scanner=PassiveScanner()
         self.last_error=None
         self._last_report=None
         self._last_report_at=None
@@ -59,22 +70,24 @@ class MonitorService(LocalService):
             from portable_console.passive_monitor import PassiveMonitor
             monitor_factory=PassiveMonitor
         self.monitor=monitor_factory(self.boot,scanner=scanner,observer_factory=observer_factory,clock=clock,
-                                     initial_state=self.ledger.monitor_state(),seed_bindings=self._legacy_seeds())
+                                     initial_state=self.ledger.monitor_state(),seed_bindings=self._legacy_seeds(scanner))
         # Establish a baseline before accepting a new declaration. Pre-existing
         # unbound Python/WB windows must not silently become the new person's.
         self.tick()
 
-    def _legacy_seeds(self):
+    def _legacy_seeds(self,scanner=None):
         with self.store.connect() as db:
             tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if "usage_sessions" not in tables:
                 return []
             # Only the protected boot marker can establish cross-version boot
             # continuity. No process-name adoption or Job assignment is used.
+            prefix=self.boot
             if "console_boot_identity" in tables:
-                marker=db.execute("SELECT boot_guid FROM console_boot_identity WHERE singleton=1").fetchone()
+                marker=db.execute("SELECT boot_guid,token_prefix FROM console_boot_identity WHERE singleton=1").fetchone()
                 if not marker or self.boot != "winboot-"+marker[0]:
                     return []
+                prefix=marker[1]
             elif not any(r[0].startswith(self.boot+":") for r in db.execute("SELECT session_token FROM entries WHERE tracked=1")):
                 return []
             columns={r[1] for r in db.execute("PRAGMA table_info(usage_sessions)")}
@@ -85,6 +98,10 @@ class MonitorService(LocalService):
                     continue
                 server=columns >= {"server_pid","server_created"} and session["server_pid"] is not None
                 pid,created=(session["server_pid"],session["server_created"]) if server else (session["root_pid"],session["root_created"])
+                if self.migration:
+                    from portable_console.live_migration import verified_binding
+                    if not verified_binding(scanner,dict(reg),prefix,pid,created):
+                        continue
                 # Never assign a registration-wide shared Job to each of its
                 # independent servers. Only this session's exact saved roots.
                 members=[dict(pid=session["root_pid"],created=session["root_created"])]
@@ -155,7 +172,7 @@ class MonitorService(LocalService):
 
     def gate_state(self):
         from portable_console.gate import status
-        state=status(self.folder)
+        state=status(self.folder.parents[1] if self.migration else self.folder)
         state.pop("launcher",None)
         return {**state,"monitor_only":True,"stale":False}
 
@@ -172,7 +189,12 @@ class MonitorService(LocalService):
         token=self.session_token(session_id,auth_id)
         action=body.get("action")
         if action=="upgrade_status":
-            return dict(version=VERSION,device_id=self.store.meta["device_id"],capabilities=CAPABILITIES,monitor_only=True)
+            return dict(version=VERSION,device_id=self.store.meta["device_id"],capabilities=CAPABILITIES,monitor_only=True,
+                        migration=self.migration,imported_rows=self.imported_rows)
+        if self.migration:
+            from portable_console.live_migration import active_key
+            if active_key(self.folder.parents[1])!=self.migration:
+                raise ValueError("迁移校验中，请稍后在新窗口登记。")
         # Compatibility replies prevent an old, already-installed IFEO helper
         # from rejecting a new launch during the migration. They confer no OS
         # privilege and do not claim that any solver time has been observed.

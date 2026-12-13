@@ -153,6 +153,32 @@ def test_click_every_sidebar_action(desktop,tmp_path,monkeypatch):
     assert messages[-1][0]=="使用说明"
 
 
+def test_live_migration_button_and_service_switch_during_computation(desktop,monkeypatch):
+    root,app,click,state,messages,calls=desktop
+    state.update(legacy=True,activated=False)
+    monkeypatch.setattr(ui.live_migration,"active_key",lambda:"a"*32 if state["activated"] else None)
+    app.pipe=ui.PIPE
+    app.refresh()
+    root.update()
+    assert app.migration_button.winfo_ismapped()
+    assert app.migration_button.winfo_width()>70
+    launches=[]
+    class Handle:
+        def Close(self):pass
+    monkeypatch.setattr(ui,"elevated",lambda args:launches.append(args) or Handle())
+    monkeypatch.setattr(ui,"helper_exit_code",lambda h:0)
+    app.migration_button.invoke()
+    assert launches==[["--migrate-live"]] and app.setup_running
+    assert str(app.start_button.cget("state"))=="disabled"
+    app.migration_button.invoke()
+    assert len(launches)==1
+    state.update(activated=True,legacy=False)
+    wait_for(root,lambda:app.solver_mode and not app.setup_running)
+    assert app.pipe==ui.live_migration.PIPE
+    assert not app.migration_button.winfo_ismapped()
+    assert str(app.start_button.cget("state"))=="normal"
+
+
 def test_legacy_offline_and_bad_month_do_not_lock_or_fake_solver_reports(desktop,tmp_path):
     root,app,click,state,messages,calls=desktop
     state["legacy"]=True

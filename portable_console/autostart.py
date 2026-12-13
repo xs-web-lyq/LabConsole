@@ -60,7 +60,9 @@ def boot_status():
         from portable_console.platform import data_dir
         scheduler = Dispatch("Schedule.Service")
         scheduler.Connect()
-        task = scheduler.GetFolder("\\").GetTask(MACHINE_NAME)
+        from portable_console.live_migration import TASK, active_key
+        migration=active_key(data_dir())
+        task = scheduler.GetFolder("\\").GetTask(TASK if migration else MACHINE_NAME)
         definition = task.Definition
         actions = definition.Actions
         if actions.Count != 1:
@@ -68,7 +70,8 @@ def boot_status():
         action = actions.Item(1)
         executable = Path(action.Path)
         if (executable.name.lower() != "labconsole.exe" or
-                executable.parent.parent != data_dir()/"runtime" or action.Arguments.strip() != "--host"):
+                executable.parent.parent != data_dir()/"runtime" or
+                action.Arguments.strip() != ("--live-host "+migration if migration else "--host")):
             return "任务归属待核实", False
         triggers = definition.Triggers
         boot = any(triggers.Item(i).Type == 8 and triggers.Item(i).Enabled for i in range(1, triggers.Count+1))

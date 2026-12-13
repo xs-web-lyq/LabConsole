@@ -33,6 +33,33 @@ def test_verified_download_and_numeric_versions(signed):
     assert u.download(u.latest()) == signed[1]
 
 
+def test_signed_live_update_does_not_prepare_or_replace_legacy_service(monkeypatch,signed,tmp_path):
+    from portable_console import platform,live_migration
+    monkeypatch.setattr(u.sys,"frozen",True,raising=False)
+    monkeypatch.setattr(platform,"admin",lambda:True)
+    monkeypatch.setattr(platform,"data_dir",lambda:tmp_path)
+    monkeypatch.setattr(platform,"write_protected_file",lambda path,data:path.write_bytes(data))
+    monkeypatch.setattr(platform,"validate_protected_tree",lambda root,expected:None)
+    monkeypatch.setattr(platform,"prepare_data",lambda:pytest.fail("must leave legacy directory alone"))
+    monkeypatch.setattr(u,"process_names",lambda:["fluent.exe","python.exe","runwb2.exe"])
+    (tmp_path/"runtime").mkdir()
+    marker=tmp_path/"runtime"/live_migration.MARKER
+    marker.write_text("1"*32)
+    original=tmp_path/"usage.db"
+    original.write_bytes(b"unmodified")
+    commands=[]
+    def run(command,**options):
+        assert options["check"] and Path(command[0]).read_bytes()==signed[1]
+        commands.append(command[1:])
+        exe=u.installed_path(signed[0])
+        exe.parent.mkdir()
+        exe.write_bytes(signed[1])
+    monkeypatch.setattr(u.subprocess,"run",run)
+    u.install(signed[0]["version"],signed[0]["sha256"])
+    assert commands==[["--migrate-live"]]
+    assert marker.read_text()=="1"*32 and original.read_bytes()==b"unmodified"
+
+
 def test_offline_does_not_start_setup(monkeypatch):
     def offline(*a, **kw):
         raise OSError("offline")
