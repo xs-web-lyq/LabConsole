@@ -31,6 +31,13 @@ def native_python(tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def isolated_migration_root(monkeypatch, tmp_path):
+    # Default lookups must never observe a real host's activation marker.
+    # Explicit ledger paths and activation scenarios still use their own data.
+    monkeypatch.setattr("portable_console.live_migration.data_dir", lambda:tmp_path/"test-console")
+
+
+@pytest.fixture(autouse=True)
 def fail_on_unexpected_message_box(monkeypatch):
     from tkinter import messagebox
     def unexpected(title, message, *args, **kwargs):

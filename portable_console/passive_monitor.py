@@ -217,6 +217,7 @@ class PassiveMonitor:
         self._raw = queue.SimpleQueue()
         self._out = []
         self._batches, self._instances = {}, {}
+        self._assigned = {}
         self._observers, self._streams = {}, {}
         self._known_keys, self._facts, self._trusted = set(), {}, {}
         self._last_reason, self._last_good, self._invalid_since = {}, {}, {}
@@ -339,10 +340,66 @@ class PassiveMonitor:
             return None, identity, "registration_ambiguous" if candidates else "registration_unavailable"
         return candidates[0]["id"], identity, "new_controller_registration"
 
+    def restore_assignments(self, assignments, controllers):
+        # An ownership decision is committed separately from the scan cache.
+        # Replay it before discovery, including scripts with no solver yet.
+        with self._lock:
+            self._assigned.update(assignments)
+            for seed in controllers:
+                bid=seed["batch_id"]
+                if bid in self._batches:
+                    self._batches[bid].update(pid=seed["pid"],created=seed["created"],
+                        batch_kind=seed["batch_kind"],identity=seed["identity"])
+            for row in [*self._batches.values(),*self._instances.values()]:
+                reg=assignments.get(row["batch_id"])
+                if reg:
+                    row["registration_id"]=reg
+                    if "batch_kind" in row:
+                        row.update(state="known",reason="restored_assignment")
+
+    def _controller(self, controllers):
+        # Keep a specifically verified inner launcher even inside a long-lived
+        # Python/Workbench parent. Unbound nested workers share their outer batch.
+        for fact in controllers:
+            bid=_identifier("batch",self.boot,*_key(fact))
+            if bid in self._assigned:
+                return fact
+        return controllers[-1]
+
+    def pending_controllers(self, owner, session_token):
+        expected=self._registration_identity(dict(owner=owner,session_token=session_token))
+        with self._lock:
+            return [dict(batch_id=bid,pid=b["pid"],created=b["created"],boot=self.boot,
+                         kind=b["batch_kind"],has_instances=b.get("has_instances",False))
+                    for bid,b in self._batches.items() if not b.get("registration_id")
+                    and b["batch_kind"] in ("python","workbench") and expected and b.get("identity")==expected
+                    and b["pid"] in self._facts and _key(self._facts[b["pid"]])==_key(b)]
+
+    def check_assignment(self, bid, owner, token):
+        with self._lock:
+            batch=self._batches.get(bid)
+            if not batch:
+                return None
+            identity=self._registration_identity(dict(owner=owner,session_token=token))
+            if batch.get("identity") and batch["identity"]!=identity:
+                raise ValueError("批次属于其他 Windows 登录会话")
+            if not batch.get("has_instances"):
+                try:
+                    fact=self.scanner.current(batch["pid"])
+                    valid=(_key(fact)==_key(batch) and _batch_kind(fact)==batch["batch_kind"]
+                           and identity and self._identity(fact)==identity and batch.get("identity")==identity)
+                except Exception:
+                    valid=False
+                if not valid:
+                    raise ValueError("脚本已退出或身份变化，请重新选择")
+            return dict(batch)
+
     def _batch(self, fact, registrations, complete, kind=None):
         bid = _identifier("batch", self.boot, fact["pid"], fact["created"])
         if bid not in self._batches:
             registration_id, identity, reason = self._assignment(fact, registrations, complete)
+            if bid in self._assigned and identity:
+                registration_id,reason=self._assigned[bid],"restored_assignment"
             row = {"batch_id": bid, "boot": self.boot, "pid": fact["pid"], "created": fact["created"],
                    "batch_kind": kind or _batch_kind(fact) or "direct-fluent", "registration_id": registration_id,
                    "identity": identity, "state": "known" if registration_id else "unassigned", "reason": reason,
@@ -502,11 +559,15 @@ class PassiveMonitor:
             root = fluent_chain[-1]
             controllers = [item for item in chain if _batch_kind(item)]
             if controllers:
-                batch = self._batch(controllers[-1], registrations, complete)
+                batch = self._batch(self._controller(controllers), registrations, complete)
             else:
                 args = self._arguments(root)
                 internal = any(re.match(r"^-(?:host|node)(?:=|$)", arg, re.I) for arg in args[1:] if isinstance(arg, str))
-                batch = self._batch(root, registrations, complete and not internal)
+                # A broker can outlive the original script. Its child is not
+                # evidence of a direct interactive launch by the new operator.
+                parent=self._facts.get(root.get("ppid"))
+                direct=not root.get("ppid") or (parent and ntpath.basename(parent["name"]).casefold()=="explorer.exe")
+                batch = self._batch(root, registrations, complete and not internal and direct)
             identity = self._identity(root)
             conflict = batch.get("identity") is not None and identity != batch["identity"]
             if conflict:
@@ -613,7 +674,7 @@ class PassiveMonitor:
                     if _batch_kind(fact):
                         chain, complete = self._chain(fact)
                         controllers = [item for item in chain if _batch_kind(item)]
-                        self._batch(controllers[-1], registrations, complete)
+                        self._batch(self._controller(controllers), registrations, complete)
                 self._update_instances(registrations)
                 self._known_keys.update(_key(fact) for fact in self._facts.values()
                     if _batch_kind(fact) or _FLUENT.fullmatch(ntpath.basename(fact.get("name", ""))))
@@ -649,6 +710,7 @@ class PassiveMonitor:
                 if row.get("registration_id") not in (None, registration_id):
                     return []
                 row.update(registration_id=registration_id, state="known", reason="human_confirmed_batch")
+                self._assigned[batch_id]=registration_id
                 self._put("batch_seen", row, batch_kind=row["batch_kind"])
                 for instance in self._instances.values():
                     if instance["batch_id"] == batch_id and instance.get("registration_id") in (None, registration_id):

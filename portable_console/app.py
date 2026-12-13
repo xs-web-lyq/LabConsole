@@ -49,6 +49,9 @@ def compatible_backend(version):
         "2.6.1": ("2.6.0",),
         "2.6.2": ("2.6.0", "2.6.1"),
         "2.6.3": ("2.6.0", "2.6.1", "2.6.2"),
+        "2.6.4": ("2.6.0", "2.6.1", "2.6.2", "2.6.3"),
+        "2.6.5": ("2.6.0", "2.6.1", "2.6.2", "2.6.3", "2.6.4"),
+        "2.6.6": ("2.6.0", "2.6.1", "2.6.2", "2.6.3", "2.6.4", "2.6.5"),
     }
     # 2.6 introduces a separate passive accounting protocol. Older backends are
     # readable for historical reports but must not be treated as this service.
@@ -399,7 +402,7 @@ class ConsoleApp(LedgerApp):
         if hasattr(self,"migration_button"):
             if offer_migration:
                 title="旧版登记可在线迁移 · 计算照常运行"
-                text="请暂停在旧窗口登记。迁移将保留历史和旧月报，已核实的任务按原人接续。"+(
+                text="迁移时暂停在旧窗口登记。迁移后请到“批次与归档”核对正在运行的脚本归属。"+(
                     "检测到旧启动规则，请管理员核对。" if info.get("enabled") or info.get("needs_recovery") else "")
                 self.migration_button.pack(side="right",padx=(12,0))
             else:

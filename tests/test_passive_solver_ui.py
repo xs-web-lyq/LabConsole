@@ -352,4 +352,8 @@ def test_real_tk_passive_views_use_only_mocked_async_actions(monkeypatch):
         assert any(c["action"] == "solver_export" and c["period"] == "week" for c in calls)
         assert app.cards["gate"].get() == "不拦截"
     finally:
+        for job in root.tk.call("after", "info"):
+            # Toplevel callbacks are owned by that widget, not the root.
+            # Cancel timers here and let each widget free its own Tcl commands.
+            root.tk.call("after", "cancel", job)
         root.destroy()

@@ -16,6 +16,19 @@ from test_solver_ledger import START, OWNER, TOKEN
 KEY="a"*32
 
 
+@pytest.mark.parametrize("flags", [2, 4])
+def test_service_account_registration_uses_empty_variant(flags):
+    calls = []
+    task = object()
+    def register(*args):
+        calls.append(args)
+        return task
+    tasks = SimpleNamespace(RegisterTaskDefinition=register)
+    definition = object()
+    assert live._register_system_task(tasks, definition, flags) is task
+    assert calls == [("LabConsolePassive", definition, flags, "SYSTEM", None, 5)]
+
+
 def legacy(root):
     (root/"runtime").mkdir()
     store=Store(root/"usage.db","fixture")
@@ -98,6 +111,104 @@ def test_no_guessed_binding(tmp_path,boot,delta,auth,name):
         assert not any(row["registration_id"] for row in service.ledger.snapshot()["batches"])
     finally:
         service.close()
+
+
+@pytest.mark.parametrize("kind",["python.exe","runwb2.exe","ansyswbu.exe"])
+@pytest.mark.parametrize("entry_map",[True,False])
+def test_migrated_batch_inherits_verified_launcher_across_handoff(tmp_path,kind,entry_map):
+    store,reg=legacy(tmp_path)
+    if entry_map:
+        with store.connect() as db:
+            db.execute("CREATE TABLE entry_processes(entry_id,pid,created,last_seen,ended)")
+            db.execute("INSERT INTO entry_processes VALUES(?,?,?,?,NULL)",(reg["id"],10,START-96,START))
+    folder,_=copy(tmp_path)
+    scanner=Scanner()
+    scanner.add(10,START-96,kind)
+    scanner.add(12,START-81,"fluent.exe",parent=10)
+    scanner.add(15,START-80,"cx2420.exe",parent=12)
+    (tmp_path/"runtime"/live.MARKER).write_text(KEY)
+    service=start(folder,scanner)
+    try:
+        new=service.dispatch_session(OWNER,dict(action="start",student_id="N",student="Next"),1,"auth")["entry"]
+        for pid in (12,15):
+            scanner.facts.pop(pid)
+        service.monitor.poll_interval=0
+        service.tick()
+        service.monitor.clock=service.ledger.clock=lambda:START+8
+        scanner.add(20,START+1,"fluent.exe",parent=10)
+        scanner.add(21,START+2,kind)
+        scanner.add(22,START+3,"fluent.exe",parent=21)
+        scanner.add(23,START+4,"broker.exe")
+        scanner.add(24,START+5,"fluent.exe",parent=23)
+        service.tick()
+        rows={i["pid"]:i for i in service.monitor.snapshot_state()["instances"]}
+        assert rows[20]["registration_id"]==reg["id"] and rows[20]["batch_id"]==rows[15]["batch_id"]
+        assert rows[22]["registration_id"]==new["id"]
+        assert rows[24]["registration_id"] is None
+    finally:
+        service.close()
+    service=start(folder,scanner)
+    try:
+        scanner.add(30,START+10,"fluent.exe",parent=10)
+        service.monitor.poll_interval=0
+        service.tick()
+        restart=next(i for i in service.monitor.snapshot_state()["instances"] if i["pid"]==30)
+        assert restart["registration_id"]==reg["id"]
+    finally:
+        service.close()
+
+
+def test_assign_dormant_script_before_first_solver_no_synthetic_time(tmp_path):
+    _,reg=legacy(tmp_path)
+    folder,_=copy(tmp_path)
+    scanner=Scanner()
+    scanner.add(10,START-90)
+    (tmp_path/"runtime"/live.MARKER).write_text(KEY)
+    s=start(folder,scanner)
+    def ask(action,**body):
+        return s.dispatch_session(OWNER,dict(action=action,**body),1,"auth")
+    try:
+        ctl=ask("solver_list")["controllers"][0]
+        assert ctl["pid"]==10 and not ctl["has_instances"]
+        body=dict(batch_id=ctl["batch_id"],registration_id=reg["id"],request_id="assign-first")
+        with pytest.raises(ValueError):
+            s.dispatch_session("other",dict(action="solver_assign",**body),2,"other")
+        result=ask("solver_assign",**body)
+        assert ask("solver_assign",**body)==result
+        snap=s.ledger.snapshot()
+        assert not snap["intervals"] and not snap["confirmations"] and not snap["batches"]
+        assert not ask("solver_list")["controllers"]
+        new=ask("start",student_id="N",student="Next")["entry"]
+        with pytest.raises(ValueError):
+            ask("solver_assign",batch_id=ctl["batch_id"],registration_id=new["id"],request_id="replace")
+        with s.store.connect() as db:
+            assert db.execute("SELECT COUNT(*) FROM solver_assignments").fetchone()[0]==1
+            db.execute("DELETE FROM solver_meta WHERE key='monitor_state'")
+    finally:s.close()
+    scanner.add(15,START-1,"fluent.exe",parent=10)
+    s=start(folder,scanner)
+    try:
+        assert s.ledger.snapshot()["batches"][0]["registration_id"]==reg["id"]
+    finally:s.close()
+
+
+def test_reused_script_before_confirmation_and_stale_legacy_binding(tmp_path):
+    old,reg=legacy(tmp_path)
+    with old.connect() as db:
+        db.execute("CREATE TABLE entry_processes(entry_id,pid,created,last_seen,ended)")
+        db.execute("INSERT INTO entry_processes VALUES(?,?,?,?,NULL)",(reg["id"],10,START-96,START))
+    folder,_=copy(tmp_path)
+    scanner=Scanner()
+    scanner.add(10,START-60)
+    (tmp_path/"runtime"/live.MARKER).write_text(KEY)
+    s=start(folder,scanner)
+    try:
+        ctl=s.dispatch_session(OWNER,dict(action="solver_list"),1,"auth")["controllers"][0]
+        scanner.add(10,START-5)
+        with pytest.raises(ValueError,match="已退出"):
+            s.dispatch_session(OWNER,dict(action="solver_assign",batch_id=ctl["batch_id"],
+                registration_id=reg["id"],request_id="stale"),1,"auth")
+    finally:s.close()
 
 
 def test_detect_legacy_declaration_changes_and_foreign_db(tmp_path):

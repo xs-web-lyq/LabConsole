@@ -78,6 +78,9 @@ class SolverLedger:
                 CREATE UNIQUE INDEX IF NOT EXISTS solver_open_gap ON solver_gaps(instance_id) WHERE ended IS NULL;
                 CREATE TABLE IF NOT EXISTS solver_requests(
                     request_id TEXT PRIMARY KEY,action TEXT NOT NULL,fingerprint TEXT NOT NULL,result TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS solver_assignments(
+                    batch_id TEXT PRIMARY KEY, registration_id TEXT NOT NULL, boot TEXT NOT NULL,
+                    actor TEXT NOT NULL, decided_at REAL NOT NULL, reason TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS solver_confirmations(
                     confirmation_id TEXT PRIMARY KEY,batch_id TEXT NOT NULL,registration_id TEXT NOT NULL,
                     started REAL NOT NULL,ended REAL NOT NULL,actor TEXT NOT NULL,confirmed_at REAL NOT NULL,note TEXT NOT NULL);
@@ -237,6 +240,9 @@ class SolverLedger:
                 registration_id = None
             batch = db.execute("SELECT * FROM solver_batches WHERE batch_id=?",(batch_id,)).fetchone()
             if not batch:
+                saved=db.execute("SELECT registration_id FROM solver_assignments WHERE batch_id=? AND boot=?",(batch_id,self.boot)).fetchone()
+                if saved:
+                    registration_id=saved[0]
                 created=event.get("created")
                 first=max(self.effective_from,min(created,at)) if type(created) in (int,float) and math.isfinite(created) else at
                 db.execute("INSERT INTO solver_batches VALUES(?,?,?,?,?,?,?)",(batch_id,registration_id,str(event.get("boot",self.boot)),first,at,"unknown",str(event.get("reason","awaiting_evidence"))[:100]))
@@ -339,6 +345,49 @@ class SolverLedger:
             update_batch_state()
             self._bump(db)
             return True
+
+    def assign(self, owner, batch_id, registration_id, request_id, *, evidence=None, reason="operator"):
+        """Bind a controller or observed batch without inventing a solving interval."""
+        if not isinstance(batch_id,str) or not batch_id or not isinstance(registration_id,str):
+            raise ValueError("请选择批次与原登记")
+        with self.lock,self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            payload=dict(owner=owner.casefold(),batch_id=batch_id,registration_id=registration_id,reason=reason)
+            fingerprint, prior=self._request(db,request_id,"assign",payload)
+            if prior is not None:
+                return prior
+            reg=db.execute("SELECT owner,started FROM entries WHERE id=?",(registration_id,)).fetchone()
+            if not reg or reg["owner"].casefold()!=owner.casefold():
+                raise ValueError("只能关联本 Windows 账号的原登记")
+            row=db.execute("SELECT registration_id,boot,started FROM solver_batches WHERE batch_id=?",(batch_id,)).fetchone()
+            saved=db.execute("SELECT registration_id FROM solver_assignments WHERE batch_id=?",(batch_id,)).fetchone()
+            if not row and not evidence:
+                raise ValueError("找不到活动脚本或已有批次，请刷新")
+            if evidence:
+                if evidence.get("batch_id")!=batch_id or evidence.get("boot")!=self.boot:
+                    raise ValueError("脚本身份已变化，请刷新后重新选择")
+                if evidence.get("registration_id") not in (None,registration_id):
+                    raise ValueError("不能更换已确认的原提交人")
+            if ((row and row["registration_id"] not in (None,registration_id)) or
+                    (saved and saved[0]!=registration_id)):
+                raise ValueError("不能更换已确认的原提交人")
+            now=finite(self.clock())
+            if not saved:
+                db.execute("INSERT INTO solver_assignments VALUES(?,?,?,?,?,?)",
+                           (batch_id,registration_id,row["boot"] if row else self.boot,owner,now,reason))
+            if row and row["registration_id"] is None:
+                db.execute("UPDATE solver_batches SET registration_id=? WHERE batch_id=?",(registration_id,batch_id))
+                db.execute("UPDATE solver_intervals SET registration_id=? WHERE batch_id=? AND registration_id IS NULL",(registration_id,batch_id))
+                self._bump(db)
+            result=dict(batch_id=batch_id,registration_id=registration_id,assigned=True)
+            self._save_request(db,request_id,"assign",fingerprint,result)
+            return result
+
+    def restored_assignments(self):
+        with self.store.connect() as db:
+            return dict(db.execute("""SELECT batch_id,registration_id FROM solver_assignments WHERE boot=?
+                UNION SELECT batch_id,registration_id FROM solver_batches WHERE boot=? AND registration_id IS NOT NULL""",
+                (self.boot,self.boot)))
 
     def confirm(self, owner, batch_id, started, ended, note, request_id, registration_id=None):
         started, ended = finite(started), finite(ended)

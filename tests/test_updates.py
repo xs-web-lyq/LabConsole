@@ -108,8 +108,10 @@ def test_busy_or_unknown_postpones_before_mutations(monkeypatch, name):
         runtime.setup_host()
 
 
-def test_recheck_after_download_defers_before_any_write(monkeypatch, signed):
+def test_recheck_after_download_defers_before_any_write(monkeypatch, signed, tmp_path):
     from portable_console import platform
+    # This simulates an unmigrated host even when the developer machine is live.
+    monkeypatch.setattr(platform, "data_dir", lambda: tmp_path)
     monkeypatch.setattr(u.sys, "frozen", True, raising=False)
     monkeypatch.setattr(platform, "admin", lambda: True)
     monkeypatch.setattr(platform, "prepare_data", lambda: pytest.fail("busy"))

@@ -9,6 +9,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import closing
 
 from local_usage.service import Service as LocalService
 from portable_console.solver_ledger import BASIS, CAPABILITIES, SolverLedger, period_bounds
@@ -19,7 +20,7 @@ def backup_before_migration(folder):
     path=Path(folder)/"usage.db"
     if not path.is_file():
         return None
-    with sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=3) as check:
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=3)) as check:
         if check.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='solver_meta'").fetchone():
             if check.execute("SELECT 1 FROM solver_meta WHERE key='effective_from'").fetchone():
                 return None
@@ -27,8 +28,8 @@ def backup_before_migration(folder):
     directory.mkdir(parents=True,exist_ok=False)
     target=directory/"usage.db"
     try:
-        with sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=3) as source:
-            with sqlite3.connect(target) as destination:
+        with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=3)) as source:
+            with closing(sqlite3.connect(target)) as destination:
                 source.backup(destination)
         return target
     except Exception:
@@ -69,8 +70,19 @@ class MonitorService(LocalService):
         if monitor_factory is None:
             from portable_console.passive_monitor import PassiveMonitor
             monitor_factory=PassiveMonitor
+        self.controller_seeds=[]
+        seeds=self._legacy_seeds(scanner)
+        existing=self.ledger.restored_assignments()
+        for item in self.controller_seeds:
+            bid=item["batch_id"]
+            if bid in existing:
+                continue
+            self.ledger.assign(item["owner"],bid,item["registration_id"],"legacy-"+bid,
+                               evidence=item,reason="verified_legacy_controller")
         self.monitor=monitor_factory(self.boot,scanner=scanner,observer_factory=observer_factory,clock=clock,
-                                     initial_state=self.ledger.monitor_state(),seed_bindings=self._legacy_seeds(scanner))
+                                     initial_state=self.ledger.monitor_state(),seed_bindings=seeds)
+        if hasattr(self.monitor,"restore_assignments"):
+            self.monitor.restore_assignments(self.ledger.restored_assignments(),self.controller_seeds)
         # Establish a baseline before accepting a new declaration. Pre-existing
         # unbound Python/WB windows must not silently become the new person's.
         self.tick()
@@ -78,7 +90,7 @@ class MonitorService(LocalService):
     def _legacy_seeds(self,scanner=None):
         with self.store.connect() as db:
             tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if "usage_sessions" not in tables:
+            if "usage_sessions" not in tables and not (self.migration and "entry_processes" in tables):
                 return []
             # Only the protected boot marker can establish cross-version boot
             # continuity. No process-name adoption or Job assignment is used.
@@ -92,7 +104,7 @@ class MonitorService(LocalService):
                 return []
             columns={r[1] for r in db.execute("PRAGMA table_info(usage_sessions)")}
             seeds=[]
-            for session in db.execute("SELECT * FROM usage_sessions WHERE closed=0"):
+            for session in (db.execute("SELECT * FROM usage_sessions WHERE closed=0") if "usage_sessions" in tables else ()):
                 reg=db.execute("SELECT * FROM entries WHERE id=?",(session["entry_id"],)).fetchone()
                 if not reg:
                     continue
@@ -108,6 +120,9 @@ class MonitorService(LocalService):
                 if server:
                     members.append(dict(pid=session["server_pid"],created=session["server_created"]))
                 seeds.append(dict(pid=pid,created=created,registration_id=reg["id"],owner=reg["owner"],session_token=reg["session_token"],members=members))
+            if self.migration:
+                from portable_console.live_migration import controller_bindings
+                self.controller_seeds=controller_bindings(db,scanner,prefix,self.boot,seeds)
             return seeds
 
     def tick(self,force=False):
@@ -232,9 +247,23 @@ class MonitorService(LocalService):
             offset,limit=self._page(body)
             rows=self.ledger.batches(bool(body.get("include_archived",False)),body.get("entry_id"))
             registrations=[r for r in self.ledger.registrations(True) if r["owner"].casefold()==owner.casefold()]
-            return dict(batches=rows[offset:offset+limit],registrations=registrations[:200],registrations_total=len(registrations),registrations_truncated=len(registrations)>200,
+            controllers=self.monitor.pending_controllers(owner,token) if hasattr(self.monitor,"pending_controllers") else []
+            return dict(batches=rows[offset:offset+limit],controllers=controllers,registrations=registrations[:200],registrations_total=len(registrations),registrations_truncated=len(registrations)>200,
                         total=len(rows),has_more=offset+limit<len(rows),now=self.clock(),basis=BASIS)
+        if action=="solver_assign":
+            bid=body.get("batch_id")
+            if not isinstance(bid,str):
+                raise ValueError("请选择脚本或批次")
+            evidence=self.monitor.check_assignment(bid,owner,token)
+            result=self.ledger.assign(owner,bid,body.get("registration_id"),body.get("request_id"),evidence=evidence)
+            self.dirty.set()
+            for event in self.monitor.confirm_batch(bid,dict(id=result["registration_id"])):
+                self.ledger.consume(event)
+            self.ledger.save_monitor_state(self.monitor.snapshot_state())
+            return result
         if action=="solver_confirm":
+            if body.get("registration_id") and hasattr(self.monitor,"check_assignment"):
+                self.monitor.check_assignment(body.get("batch_id"),owner,token)
             result=self.ledger.confirm(owner,body.get("batch_id"),body.get("started"),body.get("ended"),body.get("note"),body.get("request_id"),body.get("registration_id"))
             confirmation=result["confirmation"]
             with self.store.connect() as db:
@@ -242,6 +271,7 @@ class MonitorService(LocalService):
             try:
                 for event in self.monitor.confirm_batch(confirmation["batch_id"],dict(row)):
                     self.ledger.consume(event)
+                self.ledger.save_monitor_state(self.monitor.snapshot_state())
             except Exception:
                 logging.exception("FC_PASSIVE_ASSIGNMENT_RETRY")
             self.dirty.set()

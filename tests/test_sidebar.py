@@ -36,6 +36,7 @@ def desktop(tmp_path, monkeypatch):
     messages,actions,errors=[],[],[]
     state=dict(legacy=False, offline=False, old_gate=False, user_start=False)
     service=MonitorService(tmp_path/"service","Synthetic",boot="boot",scanner=Scanner(),observer_factory=Observer)
+    state["service"]=service
     monkeypatch.setattr(service,"gate_state",lambda:dict(enabled=state["old_gate"],needs_recovery=False))
     root.report_callback_exception=lambda kind,exc,tb:errors.append((kind.__name__,str(exc)))
     def call(pipe,body,**kw):
@@ -86,6 +87,45 @@ def desktop(tmp_path, monkeypatch):
         root.destroy()
         service.close()
         assert not errors,errors
+
+
+def test_history_compact_display_keeps_full_id_and_separate_solver_state(desktop,monkeypatch):
+    from portable_console.solver_usage_dialog import elapsed
+    root,app,click,state,messages,calls = desktop
+    assert ui.backend_mode("2.6.5",ui.PASSIVE_CAPABILITIES)=="solver"
+    key = "batch:"+"983ae57d"*8
+    rows = [dict(batch_id=key, student="待核实归属", registration_id=None, state="running",
+                 pending_review=True, automatic_seconds=587, manual_seconds=0)]
+    def respond(body, done, *args, **kwargs):
+        assert body["action"]=="solver_list"
+        done(dict(batches=rows, registrations=[], controllers=[], total=len(rows)))
+    monkeypatch.setattr(app,"request",respond)
+    click("批次与归档")
+    view=app.solver_usage_window
+    view.window.geometry("920x580+3000+3000")
+    root.update()
+    assert [w.cget("text") for w in view.metrics]==["1","1","1","0"]
+    assert view.batch_tree.item(key,"values")[:4]==("#983AE57D","待核实归属","00:09:47","00:00:00")
+    assert elapsed(360061)=="100:01:01" and elapsed(None)=="—"
+    assert view.prev.instate(["disabled"]) and view.next.instate(["disabled"])
+    assert view.confirm_button.instate(["disabled"])
+    view.batch_tree.selection_set(key)
+    root.update()
+    assert view.confirm_button.instate(["!disabled"]) and view.assign_button.instate(["!disabled"])
+    copied=[]
+    monkeypatch.setattr(view.window,"clipboard_clear",lambda:None)
+    monkeypatch.setattr(view.window,"clipboard_append",copied.append)
+    view.copy_batch.invoke()
+    assert copied==[key]
+    view.assign_button.invoke()
+    dialog=view.assignment_window
+    assert dialog.targets[dialog.target.get()]==key
+    dialog.window.destroy()
+    rows.clear()
+    view.refresh()
+    root.update()
+    assert view.batch_tree.blank.winfo_ismapped() and view.copy_batch.instate(["disabled"])
+    assert view.confirm_button.instate(["disabled"]) and view.assign_button.instate(["disabled"])
 
 
 def test_click_every_sidebar_action(desktop,tmp_path,monkeypatch):
@@ -151,6 +191,32 @@ def test_click_every_sidebar_action(desktop,tmp_path,monkeypatch):
     buttons["关闭"].invoke()
     click("使用说明")
     assert messages[-1][0]=="使用说明"
+
+
+def test_bind_script_from_batch_tab_without_adding_a_time_range(desktop):
+    root,app,click,state,messages,calls=desktop
+    service=state["service"]
+    scanner=service.monitor.scanner
+    scanner.add(123,time.time()-30,"python.exe",identity=("fixture",1,"fixture-auth"))
+    service.monitor.poll_interval=0
+    service.tick()
+    app.fields["student"].set("Original")
+    app.fields["student_id"].set("A")
+    app.start_button.invoke()
+    wait_for(root,lambda:app.registered)
+    click("批次与归档")
+    view=app.solver_usage_window
+    wait_for(root,lambda:len(view.controllers)==1 and not view.busy)
+    view.assign_button.invoke()
+    dialog=view.assignment_window
+    assert len(dialog.targets)==len(dialog.choices)==1
+    dialog.target.set(next(iter(dialog.targets)))
+    dialog.registration.set(next(iter(dialog.choices)))
+    dialog.submit_button.invoke()
+    wait_for(root,lambda:not view.controllers and not app.awaiting_readback)
+    assignments=[b for b in calls if b["action"]=="solver_assign"]
+    assert len(assignments)==1 and "started" not in assignments[0] and "ended" not in assignments[0]
+    assert not service.ledger.snapshot()["intervals"]
 
 
 def test_live_migration_button_and_service_switch_during_computation(desktop,monkeypatch):

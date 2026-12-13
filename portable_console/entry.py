@@ -10,7 +10,7 @@ def main():
         from tkinter import messagebox
         messagebox.showinfo("运行中迁移完成",
             f"已核对并归档 {result['rows']} 条旧登记。原账本保留，旧后台未停止。\n"
-            "请只在新版登记。原有任务无需重启，未能确认的批次请在“批次与归档”中核对。")
+            "请只在新版登记。原有任务无需重启。交接桌面前，请到“批次与归档”点“关联脚本 / 原登记人”，核对未能自动识别的脚本。")
         return 0
     if len(sys.argv)==3 and sys.argv[1]=="--live-host":
         from portable_console.live_migration import host

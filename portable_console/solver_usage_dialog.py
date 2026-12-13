@@ -8,7 +8,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import re
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, ttk, font as tkfont
+from portable_console import usage_widgets as ui
 import uuid
 
 from local_usage.store import TZ, parse_stamp, stamp
@@ -55,9 +56,12 @@ def confirmation_body(batch, registration_id, started, ended, note, request_id):
     return body
 
 
-def seconds_text(value):
-    return f"{max(0, value) / 3600:.3f} 小时" if isinstance(value, (int, float)) else "—"
-
+def elapsed(seconds):
+    if not isinstance(seconds, (float,int)):
+        return "—"
+    minutes, sec = divmod(int(max(0,seconds)),60)
+    hours, mins = divmod(minutes,60)
+    return f"{hours:02d}:{mins:02d}:{sec:02d}"
 
 def current_friday(now=None):
     now = now or datetime.now(TZ)
@@ -93,128 +97,221 @@ class SolverUsageWindow:
         self.history_loaded = False
         self.window = window = tk.Toplevel(app.root)
         window.title("历史与报表 · 纯求解统计")
-        window.geometry("1140x720")
-        window.minsize(920, 580)
-        window.configure(bg="#f4f7fb")
-        panel = ttk.Frame(window, padding=18)
-        panel.pack(fill="both", expand=True)
-        ttk.Label(panel, text="历史与报表", font=("Microsoft YaHei UI", 17, "bold")).pack(anchor="w")
-        ttk.Label(panel, text="只计可靠求解；准备和加载不计。归档不停止计算；人工确认有独立记录，不与自动观测重复计时。",
-                  wraplength=1050).pack(anchor="w", pady=(5, 12))
+        width = min(1140, max(860, window.winfo_screenwidth()-60))
+        height = min(675, max(540, window.winfo_screenheight()-105))
+        window.geometry(f"{width}x{height}")
+        window.minsize(860, 540)
+        window.configure(bg=ui.BG)
+        _, self.icons = ui.styles(app.root)
+        self.face = tkfont.Font(root=window, font=(ui.FONT, 10))
+        self.buttons, self.nav = [], {}
+        self.controllers = []
+        self.assignment_supported = False
         self.status = tk.StringVar(value="正在读取本机批次…")
-        ttk.Label(panel, textvariable=self.status, wraplength=1050).pack(side="bottom", fill="x", pady=(12, 0))
-        self.tabs = ttk.Notebook(panel)
+        head = tk.Frame(window, bg=ui.WHITE, padx=23)
+        head.pack(fill="x")
+        ui.tile(head, "\ue9d2", self.icons, ui.WHITE, ui.BLUE, 36).pack(side="left", pady=15, padx=(0,11))
+        ui.label(head, "历史与报表", size=16, color=ui.INK, strong=True).pack(side="left")
+        tk.Frame(head, bg=ui.LINE, width=1, height=22).pack(side="left", padx=24)
+        ui.button(head, "统计说明", self.show_help, "Quiet").pack(side="right")
+        tk.Frame(window, bg=ui.LINE, height=1).pack(fill="x")
+        panel = tk.Frame(window, bg=ui.BG, padx=22, pady=0)
+        panel.pack(fill="both", expand=True, pady=(18,0))
+        bottom = tk.Frame(panel, bg=ui.BG)
+        bottom.pack(side="bottom", fill="x", pady=(10,12))
+        tk.Label(bottom, text="\ue946", font=(self.icons,10), fg=ui.MUTED, bg=ui.BG, bd=0).pack(side="left")
+        ui.label(bottom, "北京时间  UTC+8", size=9, color=ui.MUTED, bg=ui.BG).pack(side="right")
+        self.status_text = ui.label(bottom, textvariable=self.status, bg=ui.BG, color=ui.MUTED,
+                                    size=9, anchor="w", justify="left")
+        self.status_text.pack(side="left", fill="x", expand=True, padx=(7,12))
+        def wrap_status(event):
+            width = max(450, event.width - 3)
+            if self.status_text.cget("wraplength") != width:
+                self.status_text.configure(wraplength=width)
+        self.status_text.bind("<Configure>", wrap_status)
+        self.tabs = ttk.Notebook(panel, style="Ledger.TNotebook")
         self.tabs.pack(fill="both", expand=True)
-        self.batch_tab, self.history_tab, self.report_tab = [ttk.Frame(self.tabs, padding=12) for _ in range(3)]
-        for tab, label in ((self.batch_tab, "批次与待核实"), (self.history_tab, "登记与归档历史"), (self.report_tab, "周报与月报")):
-            self.tabs.add(tab, text=label)
-        self.buttons = []
+        self.batch_tab, self.history_tab, self.report_tab = [tk.Frame(self.tabs, bg=ui.BG) for _ in range(3)]
+        for tab, title in ((self.batch_tab,"批次与待核实"), (self.history_tab,"登记与归档历史"), (self.report_tab,"周报与月报")):
+            self.tabs.add(tab, text=title)
+            slot = tk.Frame(head, bg=ui.WHITE)
+            slot.pack(side="left", fill="y", padx=(0,8))
+            line = tk.Frame(slot, height=3, bg=ui.WHITE)
+            line.pack(side="bottom", fill="x", padx=10)
+            item = ui.button(slot, title, lambda target=tab:self.tabs.select(target), "Nav")
+            item.pack(expand=True, pady=(3,0))
+            self.nav[str(tab)] = (item,line)
         self.build_batches()
         self.build_history()
         self.build_reports()
         self.tabs.bind("<<NotebookTabChanged>>", self.tab_changed)
+        self.window.bind("<F5>", self.refresh_current)
+        self.tab_changed()
         if getattr(app, "solver_mode", False):
             self.refresh()
         else:
-            self.status.set("当前后台未提供纯求解统计。旧月报仍可通过“旧口径月报预览”查看；新功能需要旁路后台。")
+            self.status.set("当前后台未提供纯求解统计。请通过旧口径月报预览查看历史。")
             self.set_buttons(False)
 
-    def table(self, parent, columns):
-        frame = ttk.Frame(parent)
-        frame.pack(fill="both", expand=True)
-        tree = ttk.Treeview(frame, columns=[item[0] for item in columns], show="headings", selectmode="browse", height=7)
-        for key, title, width in columns:
-            tree.heading(key, text=title)
-            tree.column(key, width=width, minwidth=65)
-        tree.pack(side="left", fill="both", expand=True)
-        scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        return tree
+    def show_help(self):
+        messagebox.showinfo("统计说明",
+            "只计有可靠证据的求解时间，准备、加载和暂停不计时。时长按时、分、秒显示，报表单位为小时。\n\n"
+            "同一人在本机重叠的求解时段只计一次。人工确认须有依据，确认记录保留备查。\n\n"
+            "关联脚本可让同一脚本后续启动的算例沿用原登记人。候选脚本可能包含与计算无关的程序，请核实后操作。"
+            "仅关联批次不会绑定其他脚本。\n\n归档不停止正在运行的计算。", parent=self.window)
+
+    def refresh_current(self, _event=None):
+        if self.busy:
+            return
+        action = {str(self.batch_tab): self.refresh, str(self.history_tab): self.refresh_history,
+                  str(self.report_tab): self.load_report}
+        action[self.tabs.select()]()
+
+    def action(self, parent, text, command, variant="Outline", side="right"):
+        button = ui.button(parent, text, command, variant)
+        button.pack(side=side, padx=(8,0) if side=="right" else (0,8))
+        self.buttons.append(button)
+        return button
+
+    def section(self, parent, title):
+        shell = ui.card(parent)
+        shell.pack(fill="both", expand=True)
+        bar = tk.Frame(shell, bg=ui.WHITE)
+        bar.pack(fill="x", padx=17, pady=13)
+        ui.label(bar, title, size=12, strong=True, color=ui.INK).pack(side="left", padx=(0,16))
+        return shell, bar
+
+    def pager(self, parent, prev, nxt):
+        footer = tk.Frame(parent, bg=ui.WHITE)
+        footer.pack(side="bottom", fill="x", padx=16, pady=10)
+        tk.Frame(parent, bg=ui.LINE, height=1).pack(side="bottom", fill="x")
+        forward = self.action(footer, "下一页", nxt)
+        back = self.action(footer, "上一页", prev)
+        info = ui.label(footer, "正在读取…", size=9, color=ui.MUTED)
+        info.pack(side="right", padx=(0,8))
+        return footer, info, back, forward
 
     def build_batches(self):
-        controls = ttk.Frame(self.batch_tab)
-        controls.pack(fill="x", pady=(0, 10))
+        self.metrics = ui.metric_row(self.batch_tab, self.icons, (
+            ("本页批次", "\ue8b7", ui.BLUE, "#eaf1ff"),
+            ("本页求解中", "\ue768", "#008667", "#def8ef"),
+            ("本页待核实", "\ue823", "#c5760d", "#fff2dc"),
+            ("候选脚本", "\ue943", "#7351cf", "#f1ebff")))
+        shell, bar = self.section(self.batch_tab, "批次明细")
         self.include_archived = tk.BooleanVar(value=False)
-        ttk.Checkbutton(controls, text="包括已归档登记的批次", variable=self.include_archived,
-                        command=lambda: self.refresh(reset=True)).pack(side="left")
-        for text, command in (("刷新", self.refresh), ("上一页", self.previous_page), ("下一页", self.next_page)):
-            button = ttk.Button(controls, text=text, command=command)
-            button.pack(side="right", padx=3)
-            self.buttons.append(button)
-        self.page_label = ttk.Label(controls, text="")
-        self.page_label.pack(side="right", padx=10)
-        footer = ttk.Frame(self.batch_tab)
-        footer.pack(side="bottom", fill="x", pady=(10, 0))
-        button = ttk.Button(footer, text="人工确认选中批次的求解时段", command=self.confirm_selected)
-        button.pack(side="left")
-        self.buttons.append(button)
-        ttk.Label(footer, text="无法核实的空档不会自动补算。").pack(side="left", padx=12)
-        self.batch_tree = self.table(self.batch_tab, (("student", "使用人", 110), ("batch", "批次", 180),
-            ("state", "状态", 120), ("automatic", "自动观测", 110), ("manual", "人工确认", 110),
-            ("started", "开始", 150), ("observed", "最后观测", 150)))
+        check = ttk.Checkbutton(bar, text="包括已归档登记的批次", variable=self.include_archived,
+                                style="Ledger.TCheckbutton", command=lambda:self.refresh(reset=True))
+        check.pack(side="left")
+        self.buttons.append(check)
+        self.assign_button = self.action(bar, "关联脚本 / 原登记人", self.assign_owner, "Action")
+        self.confirm_button = self.action(bar, "人工确认时段", self.confirm_selected)
+        self.action(bar, "刷新", self.refresh)
+        footer, self.page_label, self.prev, self.next = self.pager(shell, self.previous_page, self.next_page)
+        self.selected_label = ui.label(footer, "选择一个批次查看编号", size=9, color=ui.MUTED)
+        self.selected_label.pack(side="left", padx=(0,8))
+        self.copy_batch = self.action(footer, "复制批次编号", self.copy_batch_id, "Quiet", "left")
+        self.batch_tree = ui.table(shell, (("#0","运行状态",116), ("batch","批次",119),
+            ("student","使用人",110), ("automatic","自动观测",91), ("manual","人工确认",91),
+            ("started","开始时间",150), ("observed","最后观测",150)), indicators=True)
+        self.batch_tree.bind("<<TreeviewSelect>>", self.sync_actions)
+        self.batch_tree.bind("<Control-c>", self.copy_batch_id)
+        ui.empty(self.batch_tree, "正在读取批次…")
 
     def build_history(self):
-        ttk.Label(self.history_tab, text="完整登记历史独立分页读取。旧登记不在人工确认下拉列表时，可复制原登记编号填写；后台会核验所属 Windows 账号。",
-                  wraplength=1000).pack(anchor="w", pady=(0, 10))
-        controls = ttk.Frame(self.history_tab)
-        controls.pack(fill="x", pady=(0, 10))
-        for text, command in (("刷新", self.refresh_history), ("上一页", self.previous_history_page),
-                              ("下一页", self.next_history_page)):
-            button = ttk.Button(controls, text=text, command=command)
-            button.pack(side="right", padx=3)
-            self.buttons.append(button)
-        self.history_page_label = ttk.Label(controls, text="尚未读取")
-        self.history_page_label.pack(side="right", padx=10)
-        footer = ttk.Frame(self.history_tab)
-        footer.pack(side="bottom", fill="x", pady=(10, 0))
-        archive = ttk.Button(footer, text="结束并归档选中登记", command=self.archive_selected)
-        archive.pack(side="left")
-        self.buttons.append(archive)
-        copy = ttk.Button(footer, text="复制登记编号", command=self.copy_registration_id)
-        copy.pack(side="left", padx=8)
-        self.buttons.append(copy)
-        ttk.Label(footer, text="仅本 Windows 账号；已有任务继续运行。").pack(side="left", padx=12)
-        self.history_tree = self.table(self.history_tab, (("student", "姓名", 110), ("id", "学号", 110),
-            ("registration", "登记编号", 180),
-            ("started", "登记开始", 155), ("archived", "归档时间", 155), ("duration", "可靠求解", 120),
-            ("state", "记录状态", 230)))
+        shell, bar = self.section(self.history_tab, "登记历史")
+        ui.label(bar, "归档后，已有任务继续运行", size=9, color=ui.MUTED).pack(side="left")
+        self.archive_button = self.action(bar, "结束并归档选中登记", self.archive_selected, "Action")
+        self.copy_history = self.action(bar, "复制登记编号", self.copy_registration_id)
+        self.action(bar, "刷新", self.refresh_history)
+        footer, self.history_page_label, self.hist_prev, self.hist_next = self.pager(
+            shell, self.previous_history_page, self.next_history_page)
+        self.history_hint = ui.label(footer, "仅可归档本 Windows 账号的登记", size=9, color=ui.MUTED)
+        self.history_hint.pack(side="left")
+        self.history_tree = ui.table(shell, (("student","姓名",92), ("id","学号 / 编号",100),
+            ("registration","登记编号",110), ("started","登记开始",150), ("archived","归档时间",150),
+            ("duration","可靠求解",90), ("state","记录状态",145)))
+        self.history_tree.bind("<<TreeviewSelect>>", self.sync_actions)
+        self.history_tree.bind("<Control-c>", lambda _:self.copy_registration_id())
+        ui.empty(self.history_tree, "正在读取登记…")
 
     def build_reports(self):
-        controls = ttk.Frame(self.report_tab)
-        controls.pack(fill="x", pady=(0, 10))
+        bar = tk.Frame(self.report_tab, bg=ui.BG)
+        bar.pack(fill="x", pady=(0,13))
         self.period = tk.StringVar(value="周报")
-        selector = ttk.Combobox(controls, textvariable=self.period, values=("周报", "月报"), width=8, state="readonly")
+        selector = ttk.Combobox(bar, textvariable=self.period, values=("周报", "月报"),
+                                width=6, state="readonly", style="Ledger.TCombobox")
         selector.pack(side="left")
         selector.bind("<<ComboboxSelected>>", lambda _event: self.default_period())
         self.period_value = tk.StringVar(value=current_friday())
-        ttk.Entry(controls, textvariable=self.period_value, width=15).pack(side="left", padx=8)
-        for text, command in (("读取报表", self.load_report), ("导出 CSV", self.export_report)):
-            button = ttk.Button(controls, text=text, command=command)
-            button.pack(side="left", padx=3)
-            self.buttons.append(button)
-        ttk.Button(controls, text="旧口径月报预览", command=self.legacy_report).pack(side="right")
-        ttk.Button(controls, text="导出旧月报", command=self.legacy_export).pack(side="right", padx=6)
-        ttk.Label(self.report_tab, text="月报填写 YYYY-MM；周报填写周五 YYYY-MM-DD（上周六至本周五）。旧口径包含准备/登记，与纯求解分别查看。",
-                  wraplength=1000).pack(anchor="w", pady=(0, 12))
-        self.report_note = tk.StringVar(value="选择期间后读取。")
-        self.chart = tk.Canvas(self.report_tab, height=130, background="white", highlightthickness=0)
-        self.chart.pack(fill="x", pady=(0, 8))
-        ttk.Label(self.report_tab, textvariable=self.report_note, wraplength=1000).pack(side="bottom", fill="x", pady=(10, 0))
-        self.report_tree = self.table(self.report_tab, (("student", "姓名", 125), ("id", "学号", 130),
-            ("automatic", "自动观测小时", 150), ("manual", "人工确认小时", 150),
-            ("total", "并集总小时", 150), ("pending", "待核实", 160)))
+        date = ttk.Entry(bar, textvariable=self.period_value, width=13, style="Ledger.TEntry")
+        date.pack(side="left", padx=8)
+        date.bind("<Return>", lambda _:self.load_report() if not self.busy else None)
+        self.action(bar, "读取报表", self.load_report, "Action", "left")
+        self.action(bar, "导出 CSV", self.export_report, side="left")
+        ui.button(bar, "导出旧月报", self.legacy_export).pack(side="right")
+        ui.button(bar, "旧口径月报预览", self.legacy_report).pack(side="right", padx=8)
+        self.report_note = tk.StringVar()
+        self.chart_card = ui.card(self.report_tab)
+        self.chart = tk.Canvas(self.chart_card, height=143, background=ui.WHITE, highlightthickness=0)
+        self.chart.pack(fill="x", padx=10, pady=6)
+        self.chart_rows = None
+        self.chart.bind("<Configure>", lambda e:self.paint_chart())
+        self.report_shell = shell = ui.card(self.report_tab)
+        shell.pack(fill="both", expand=True)
+        ui.label(shell, textvariable=self.report_note, size=9, color=ui.MUTED, wraplength=790,
+                 justify="left").pack(side="bottom", anchor="w", padx=16, pady=10)
+        self.report_tree = ui.table(shell, (("student","姓名",115), ("id","学号 / 编号",130),
+            ("automatic","自动观测（小时）",135), ("manual","人工确认（小时）",135),
+            ("total","合计（小时）",120), ("pending","核实状态",125)))
         self.period_value.trace_add("write", self.clear_preview)
         self.period.trace_add("write", self.clear_preview)
+        self.clear_preview()
 
     def clear_preview(self, *_args):
         self.report_tree.delete(*self.report_tree.get_children())
-        self.chart.delete("all")
-        self.report_note.set("已切换统计期间，请读取报表。")
+        self.chart_rows = None
+        self.chart_card.pack_forget()
+        self.paint_chart()
+        self.report_note.set("周报截止日为周五，格式 YYYY-MM-DD。月报请填写 YYYY-MM。")
+        ui.empty(self.report_tree, "选择统计期间，点击「读取报表」")
 
     def set_buttons(self, enabled):
         for button in self.buttons:
             button.configure(state="normal" if enabled else "disabled")
+        if enabled:
+            self.sync_actions()
+
+    def sync_actions(self, _event=None):
+        if self.busy or not hasattr(self, "batch_tree") or not getattr(self.app,"solver_mode",False):
+            return
+        def enable(widget, allowed):
+            widget.configure(state="normal" if allowed else "disabled")
+        enable(self.prev, self.offset>0)
+        enable(self.next, self.has_more)
+        enable(self.hist_prev, self.history_offset>0)
+        enable(self.hist_next, self.history_has_more)
+        selection = self.batch_tree.selection()
+        key = selection[0] if selection else None
+        row = self.batches.get(key)
+        enable(self.copy_batch, row)
+        enable(self.confirm_button, row)
+        enable(self.assign_button, self.assignment_supported and
+               (self.controllers or (row and not row.get("registration_id"))))
+        self.selected_label.configure(text=f"已选批次   {ui.short_code(key)}" if row else "选择一个批次后可确认时段")
+        selection = self.history_tree.selection()
+        reg = self.history_registrations.get(selection[0]) if selection else None
+        enable(self.copy_history, reg)
+        enable(self.archive_button, reg and not reg.get("archived") and
+               reg.get("owner","").casefold()==self.app.owner.casefold())
+        self.history_hint.configure(text=ui.fit(selection[0], self.face, 420) if reg else "仅可归档本 Windows 账号的登记")
+
+    def copy_batch_id(self, _event=None):
+        selection = self.batch_tree.selection()
+        if selection and selection[0] in self.batches:
+            self.window.clipboard_clear()
+            self.window.clipboard_append(selection[0])
+            self.status.set("已复制完整批次编号  " + selection[0])
+        return "break"
 
     def request(self, body, completed, mutation=False, failed=None):
         if not self.window.winfo_exists():
@@ -268,25 +365,45 @@ class SolverUsageWindow:
 
         def display(result):
             self.registrations = {row["id"]: row for row in result.get("registrations", [])}
+            self.assignment_supported="controllers" in result
+            self.controllers=result.get("controllers",[])
+            self.controller_ids={c["batch_id"]:c for c in self.controllers}
             self.batches = {batch_id(row): row for row in result.get("batches", []) if batch_id(row)}
             self.has_more = bool(result.get("has_more"))
             selected = self.batch_tree.selection()
             self.batch_tree.delete(*self.batch_tree.get_children())
-            labels = {"running": "求解中", "paused": "已暂停", "stopped": "已停止", "unknown": "待核实",
-                      "starting": "准备中", "loading": "加载中", "ready": "等待求解"}
-            for key, row in self.batches.items():
+            running = pending = 0
+            for i, (key,row) in enumerate(self.batches.items()):
                 registration = self.registrations.get(row.get("registration_id"), {})
-                state = "待核实" if row.get("pending_review") else labels.get(row.get("state"), "待核实")
+                running += row.get("state")=="running"
+                pending += bool(row.get("pending_review") or not row.get("registration_id"))
+                controller = self.controller_ids.get(key)
+                title = (f"{controller['kind']} · {controller['pid']}" if controller else
+                         row.get("title") or row.get("kind") or ui.short_code(key))
+                student = row.get("student") or registration.get("student") or "待核实归属"
+                if row.get("registration_id") and row.get("pending_review"):
+                    student = ui.fit(student,self.face,53)+" · 待核实"
                 if row.get("archived") or registration.get("archived"):
-                    state += " · 已归档"
-                self.batch_tree.insert("", "end", iid=key, values=(row.get("student") or registration.get("student") or "归属待确认",
-                    row.get("title") or row.get("kind") or key, state, seconds_text(row.get("automatic_seconds")),
-                    seconds_text(row.get("manual_seconds")), stamp(row.get("started")) or "—", stamp(row.get("last_seen")) or "—"))
+                    title = ui.fit(title,self.face,60)+" · 已归档"
+                self.batch_tree.insert("", "end", iid=key, tags=ui.row_tags(i),
+                    **ui.state_indicator(self.batch_tree, row.get("state")),
+                    values=(ui.fit(title,self.face,110), ui.fit(student,self.face,106),
+                        elapsed(row.get("automatic_seconds")), elapsed(row.get("manual_seconds")),
+                        stamp(row.get("started")) or "—", stamp(row.get("last_seen")) or "—"))
+            ui.empty(self.batch_tree, None if self.batches else "本页暂无批次，可查看已归档登记的批次或稍后刷新。")
             if selected and selected[0] in self.batches:
                 self.batch_tree.selection_set(selected[0])
-            self.page_label.configure(text=f"第 {self.offset // self.limit + 1} 页 · {result.get('total', len(self.batches))} 个批次")
-            recent_note = "；更早登记请到登记历史分页查看并复制编号" if result.get("registrations_truncated") else ""
-            self.status.set(f"已读取 {len(self.batches)} 个批次、{len(self.registrations)} 条近期登记{recent_note}。只读观察，不操作计算。")
+                self.batch_tree.see(selected[0])
+            for widget, n in zip(self.metrics,(len(self.batches), running, pending,
+                                               len(self.controllers) if self.assignment_supported else "—")):
+                widget.configure(text=str(n))
+            self.page_label.configure(text=f"共 {result.get('total',len(self.batches))} 个批次   ·   第 {self.offset//self.limit+1} 页")
+            self.sync_actions()
+            self.batch_note = ("本页有待核实的批次。请核对原登记人或求解时段，缺失时长不会自动补算。" if pending else
+                               "仅统计可靠的求解时间，准备和加载不计入。")
+            if result.get("registrations_truncated"):
+                self.batch_note += " 更早登记可在历史中复制编号。"
+            self.show_tab_note()
 
         self.request(body, display)
 
@@ -300,8 +417,23 @@ class SolverUsageWindow:
             self.offset += self.limit
             self.refresh()
 
+    def show_tab_note(self):
+        tab = self.tabs.select()
+        if tab==str(self.batch_tab):
+            self.status.set(getattr(self,"batch_note","正在读取本机批次…"))
+        elif tab==str(self.history_tab):
+            self.status.set("旧登记时长与求解时长分开统计。复制登记编号后可在关联或人工确认时使用。")
+        else:
+            self.status.set("同一人在本机重叠的求解时段只计一次。旧口径月报单独查看。")
+
     def tab_changed(self, _event=None):
-        if self.tabs.select() == str(self.history_tab) and not self.history_loaded:
+        current = self.tabs.select()
+        for key, (item,line) in self.nav.items():
+            item.configure(style="LedgerCurrent.TButton" if key==current else "LedgerNav.TButton")
+            line.configure(bg=ui.BLUE if key==current else ui.WHITE)
+        if not self.busy:
+            self.show_tab_note()
+        if current == str(self.history_tab) and not self.history_loaded:
             self.refresh_history()
 
     def refresh_history(self):
@@ -313,19 +445,23 @@ class SolverUsageWindow:
             self.history_loaded = True
             selected = self.history_tree.selection()
             self.history_tree.delete(*self.history_tree.get_children())
-            for key, row in self.history_registrations.items():
+            for i, (key,row) in enumerate(self.history_registrations.items()):
                 state = "已归档" if row.get("archived") else "主记录"
                 if row.get("legacy"):
-                    state += " · 旧口径历史"
+                    state += " · 旧口径"
                 if row.get("pending_review"):
                     state += " · 待核实"
-                self.history_tree.insert("", "end", iid=key, values=(row["student"], row["student_id"], key,
-                    stamp(row.get("started")), stamp(row.get("archived_at")) or "—",
-                    seconds_text(row.get("solver_seconds")), state))
+                self.history_tree.insert("", "end", iid=key, tags=ui.row_tags(i),
+                    values=(ui.fit(row["student"],self.face,88),ui.fit(row["student_id"],self.face,96),
+                    ui.short_code(key), stamp(row.get("started")), stamp(row.get("archived_at")) or "—",
+                    elapsed(row.get("solver_seconds")),state))
+            ui.empty(self.history_tree, None if self.history_registrations else "暂无登记记录")
             if selected and selected[0] in self.history_registrations:
                 self.history_tree.selection_set(selected[0])
-            self.history_page_label.configure(text=f"第 {self.history_offset // self.limit + 1} 页 · {result.get('total', len(self.history_registrations))} 条登记")
-            self.status.set(f"本页 {len(self.history_registrations)} 条登记。归档保留历史并继续跟踪原批次；旧口径与纯求解分别统计。")
+                self.history_tree.see(selected[0])
+            self.history_page_label.configure(text=f"共 {result.get('total',len(self.history_registrations))} 条登记   ·   第 {self.history_offset//self.limit+1} 页")
+            self.sync_actions()
+            self.show_tab_note()
 
         self.request(body, display)
 
@@ -345,6 +481,17 @@ class SolverUsageWindow:
             self.window.clipboard_clear()
             self.window.clipboard_append(selected[0])
             self.status.set("已复制原登记编号，可在未知归属批次的人工确认中填写。")
+
+    def assign_owner(self):
+        if not getattr(self,"assignment_supported",False):
+            messagebox.showinfo("关联原登记人","请先更新本机统计后台至 2.6.4。",parent=self.window)
+            return
+        selection=self.batch_tree.selection()
+        row=self.batches.get(selection[0]) if selection else None
+        if not self.controllers and (not row or row.get("registration_id")):
+            messagebox.showinfo("关联原登记人","请选中待核实的批次，或刷新后选择仍在运行的脚本。",parent=self.window)
+            return
+        self.assignment_window=AssignmentWindow(self,row)
 
     def confirm_selected(self):
         selected = self.batch_tree.selection()
@@ -399,38 +546,52 @@ class SolverUsageWindow:
             if hasattr(self, "chart"):
                 self.draw_chart(report.get("summary", []))
             self.report_tree.delete(*self.report_tree.get_children())
+            ui.empty(self.report_tree, None if report.get("summary") else "暂无可归属的求解时长，请查看待核实批次。")
             for index, row in enumerate(report.get("summary", [])):
-                self.report_tree.insert("", "end", iid=str(index), values=(row["student"], row["student_id"],
+                self.report_tree.insert("", "end", iid=str(index), tags=ui.row_tags(index),
+                    values=(ui.fit(row["student"],self.face,110), ui.fit(row["student_id"],self.face,125),
                     f"{row.get('automatic_hours', 0):.3f}", f"{row.get('manual_hours', 0):.3f}",
-                    f"{row.get('total_hours', 0):.3f}", "有待核实时段" if row.get("pending_review") else "无"))
-            coverage = "覆盖不完整：含切换前历史或待核实批次；空结果不代表没有计算。" if report.get("coverage") == "partial" else "按本期间已取得的可靠证据统计。"
+                    f"{row.get('total_hours', 0):.3f}", "有待核实时段" if row.get("pending_review") else "无待核实项"))
+            coverage = "统计覆盖不完整，空结果不代表没有计算。" if report.get("coverage") == "partial" else "已按可靠证据统计。"
             preview = f"仅预览前200名，共{report.get('summary_total', len(report.get('summary', [])))}名；导出包含完整汇总。" if report.get("summary_truncated") else ""
-            self.report_note.set(f"{stamp(report.get('begin'))} 至 {stamp(report.get('end'))} · 纯求解口径 · 账本版本 {report.get('ledger_revision', '—')}。{preview}{coverage}人工确认与自动观测取并集，不直接相加。")
-            self.status.set("报表已读取。" + preview + coverage + "明细导出由后台生成，超过交互分页的记录也保留。")
+            self.report_note.set(f"{stamp(report.get('begin'))} 至 {stamp(report.get('end'))}   ·   账本版本 {report.get('ledger_revision', '—')}   ·   {coverage}{preview}")
+            self.status.set("报表已读取。" + preview + "同一人在本机重叠的求解时段只计一次。")
 
         self.request(body, display)
 
     def draw_chart(self, rows):
-        canvas = self.chart
-        canvas.delete("all")
-        canvas.create_text(12, 15, anchor="w", text="按求解时长排序 · 前 4 位", fill="#203958")
-        canvas.create_text(340, 15, anchor="w", text="■ 自动观测", fill="#2563eb")
-        canvas.create_text(445, 15, anchor="w", text="■ 人工补记", fill="#b45309")
-        if not rows:
-            canvas.create_text(12, 66, anchor="w", text="该期间暂无可归属的求解时长", fill="#64748b")
+        self.chart_rows = rows[:4]
+        self.chart_card.pack(fill="x", pady=(0,14), before=self.report_shell)
+        self.paint_chart()
+
+    def paint_chart(self):
+        c = self.chart
+        c.delete("all")
+        if self.chart_rows is None:
             return
-        maximum = max([r.get("total_hours", 0) for r in rows]+[1e-12])
-        width = max(400, canvas.winfo_width()-285)
-        for i, row in enumerate(rows[:4]):
-            y = 42+i*23
-            canvas.create_text(12,y,anchor="w",text=str(row["student"])[:10],fill="#334155")
-            x = 165
-            for key, color in (("automatic_hours","#2563eb"),("manual_hours","#f59e0b")):
-                w = width*row.get(key,0)/maximum
-                if w>0:
-                    canvas.create_rectangle(x,y-6,x+w,y+6,fill=color,outline="")
-                x += w
-            canvas.create_text(x+8,y,anchor="w",text=f"{row.get('total_hours',0):.3f} 小时",fill="#334155")
+        width = max(520,c.winfo_width())
+        def text(x,y,s,fg=ui.TEXT,bold=False,anchor="w"):
+            c.create_text(x,y,text=s,anchor=anchor,fill=fg,font=(ui.FONT,10,"bold" if bold else "normal"))
+        text(9,19,"求解时长前四名",ui.INK,True)
+        for left,color,title in ((width-205,ui.BLUE,"自动观测"),(width-100,"#eda33c","人工确认")):
+            c.create_oval(left,15,left+9,24,fill=color,outline="")
+            text(left+16,19,title,ui.MUTED)
+        if not self.chart_rows:
+            text(width/2,79,"该期间暂无可归属的求解时长",ui.MUTED,anchor="center")
+            return
+        maximum = max([r.get("total_hours",0) for r in self.chart_rows]+[1e-12])
+        for i,row in enumerate(self.chart_rows):
+            y = 48+i*26
+            text(9,y,ui.fit(str(row["student"]),self.face,119))
+            x = 145
+            bar = width-x-140
+            c.create_rectangle(x,y-5,x+bar,y+5,fill="#f1f5fa",outline="")
+            for key,color in (("automatic_hours",ui.BLUE),("manual_hours","#eda33c")):
+                span = bar*row.get(key,0)/maximum
+                if span>0:
+                    c.create_rectangle(x,y-5,x+span,y+5,fill=color,outline="")
+                x += span
+            text(width-8,y,f"{row.get('total_hours',0):.3f} 小时",anchor="e")
 
     def export_report(self):
         body = self.report_request("solver_export")
@@ -496,6 +657,61 @@ class SolverUsageWindow:
         self.app.preview_report()
 
 
+class AssignmentWindow:
+    def __init__(self,history,selected):
+        self.history=history
+        self.request_id=uuid.uuid4().hex
+        self.window=window=tk.Toplevel(history.window)
+        window.title("关联脚本与原登记人")
+        window.transient(history.window)
+        body=ttk.Frame(window,padding=18)
+        body.pack(fill="both",expand=True)
+        self.targets={}
+        for c in history.controllers:
+            kind="Python" if c["kind"]=="python" else "Workbench"
+            label=f"{kind} · PID {c['pid']} · 启动于 {stamp(c['created'])}"
+            self.targets[label]=c["batch_id"]
+        choice=""
+        if selected and not selected.get("registration_id"):
+            key=batch_id(selected)
+            choice=next((k for k,v in self.targets.items() if v==key),"")
+            if not choice:
+                choice="仅所选批次 · "+key
+                self.targets[choice]=key
+        self.choices={f"{row['student']}（{row['student_id']}） · {stamp(row['started'])} · {key}":key
+                      for key,row in history.registrations.items()}
+        self.target=tk.StringVar(value=choice)
+        self.registration=tk.StringVar()
+        for title,variable,values,state in (("待核实脚本或批次",self.target,self.targets,"readonly"),
+                ("原登记人或历史登记编号",self.registration,self.choices,"normal")):
+            ttk.Label(body,text=title).pack(anchor="w",pady=(6,2))
+            ttk.Combobox(body,textvariable=variable,values=list(values),width=70,state=state).pack(fill="x")
+        self.status=tk.StringVar(value="请核对进程号和启动时间。关联脚本后，该脚本后续可识别的算例沿用原登记人。仅关联批次不会绑定其他脚本。此操作只确定归属，不补记时长，已确认的归属不能覆盖。")
+        ttk.Label(body,textvariable=self.status,wraplength=535).pack(anchor="w",pady=12)
+        self.submit_button=ui.button(body,"确认归属并留痕",self.submit,"Action")
+        self.submit_button.pack(anchor="e")
+
+    def submit(self):
+        bid=self.targets.get(self.target.get())
+        reg=selected_registration(self.registration.get(),self.choices)
+        if not bid or not reg:
+            self.status.set("请同时选择脚本或批次及原登记人。")
+            return
+        self.submit_button.configure(state="disabled")
+        def done(_):
+            if self.window.winfo_exists():
+                self.window.destroy()
+            self.history.app.refresh()
+            self.history.refresh(reset=True)
+        def failed(error):
+            if self.window.winfo_exists():
+                self.status.set(str(error))
+                self.submit_button.configure(state="normal")
+        body=dict(action="solver_assign",batch_id=bid,registration_id=reg,request_id=self.request_id)
+        if not self.history.request(body,done,True,failed):
+            failed("正在刷新，请稍后再试。")
+
+
 class ConfirmationWindow:
     def __init__(self, history, batch):
         self.history, self.batch = history, batch
@@ -521,7 +737,7 @@ class ConfirmationWindow:
                   wraplength=580).grid(row=5, column=0, columnspan=2, sticky="w", pady=(8, 10))
         self.status = tk.StringVar(value="请核实批次归属及实际起止时间后提交。")
         ttk.Label(body, textvariable=self.status, wraplength=580).grid(row=6, column=0, columnspan=2, sticky="w", pady=6)
-        self.submit_button = ttk.Button(body, text="确认并留痕", command=self.submit)
+        self.submit_button = ui.button(body, "确认并留痕", self.submit, "Action")
         self.submit_button.grid(row=7, column=1, sticky="e", pady=(8, 0))
 
     def submit(self):

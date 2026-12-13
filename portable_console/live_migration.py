@@ -158,6 +158,66 @@ def verified_binding(scanner,reg,prefix,pid,created):
         return False
 
 
+def controller_bindings(db, scanner, prefix, boot, seeds):
+    """Verify a live launcher, not a reused PID, desktop, or common process name."""
+    from portable_console.passive_monitor import PassiveMonitor, _batch_kind, _identifier, _FLUENT
+    from collections import defaultdict
+    candidates=defaultdict(dict)
+    by_instance={}
+    def exact(pid,created=None):
+        try:
+            fact=scanner.current(pid)
+            if fact["pid"]==pid and (created is None or fact["created"]==created):
+                return fact
+        except Exception:
+            pass
+        return None
+    def record(fact,reg):
+        if not fact or not _batch_kind(fact) or not reg["tracked"] or not (reg["session_token"] or "").startswith(prefix+":"):
+            return
+        if fact["created"]<reg["started"]:
+            return
+        try:
+            owner,session,auth=scanner.identity(fact)
+            identity=[owner.casefold(),int(session),str(auth)]
+        except Exception:
+            return
+        if identity!=PassiveMonitor._registration_identity(reg):
+            return
+        key=(fact["pid"],fact["created"])
+        bid=_identifier("batch",boot,*key)
+        candidates[key][reg["id"]]=dict(batch_id=bid,boot=boot,pid=key[0],created=key[1],
+            registration_id=reg["id"],owner=reg["owner"],identity=identity,batch_kind=_batch_kind(fact))
+        return key
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='entry_processes'").fetchone():
+        for row in db.execute("""SELECT p.pid,p.created,e.id,e.owner,e.started,e.tracked,e.session_token
+                FROM entry_processes p JOIN entries e ON e.id=p.entry_id WHERE p.ended IS NULL"""):
+            record(exact(row["pid"],row["created"]),dict(row))
+    for item in seeds:
+        # A direct, live parent of a verified launch may be inherited. Never
+        # traverse an arbitrary broker/IDE to infer ownership of its siblings.
+        reg=dict(db.execute("SELECT * FROM entries WHERE id=?",(item["registration_id"],)).fetchone())
+        root=item["members"][0]
+        fact=exact(root["pid"],root["created"])
+        if not fact:
+            continue
+        if _batch_kind(fact):
+            item["members"]=item["members"][1:]
+            continue
+        if not _FLUENT.fullmatch(ntpath.basename(fact.get("name",""))) or not verified_binding(
+                scanner,reg,prefix,root["pid"],root["created"]):
+            continue
+        controller=exact(fact.get("ppid")) if fact.get("ppid") else None
+        if controller and controller["created"]<=fact["created"]:
+            by_instance[id(item)]=record(controller,reg)
+    verified={k:next(iter(v.values())) for k,v in candidates.items() if len(v)==1}
+    for item in seeds:
+        mapped=verified.get(by_instance.get(id(item)))
+        if mapped:
+            item["batch_id"]=mapped["batch_id"]
+    return list(verified.values())
+
+
 def _protected_json(path, data):
     write_protected_file(path,json.dumps(data,ensure_ascii=False).encode("utf-8"))
 
@@ -205,6 +265,12 @@ def _existing(tasks, root):
     return None
 
 
+def _register_system_task(tasks, definition, flags):
+    # TASK_LOGON_SERVICE_ACCOUNT requires an empty VARIANT. An empty string
+    # becomes a BSTR and Windows can reject the task with 0x8007052E.
+    return tasks.RegisterTaskDefinition(TASK, definition, flags, "SYSTEM", None, 5)
+
+
 def _register(scheduler,tasks,target,key,existing):
     definition=scheduler.NewTask(0)
     definition.RegistrationInfo.Description="研算旁路统计，独立于旧版控制台"
@@ -226,7 +292,7 @@ def _register(scheduler,tasks,target,key,existing):
     action.Path=str(target)
     action.WorkingDirectory=str(target.parent)
     action.Arguments="--live-host "+valid_key(key)
-    return tasks.RegisterTaskDefinition(TASK,definition,4 if existing else 2,"SYSTEM","",5)
+    return _register_system_task(tasks, definition, 4 if existing else 2)
 
 
 def _verify_login(root):
@@ -383,7 +449,7 @@ def _handover(root):
         elif live and existing and _probe(root) is None:
             # Restore the prior passive task on startup failure. Never operate
             # on the legacy task, and never restore the old registration db.
-            previous=tasks.RegisterTaskDefinition(TASK,existing.Definition,4,"SYSTEM","",5)
+            previous=_register_system_task(tasks, existing.Definition, 4)
             previous.Run("")
         raise
 
