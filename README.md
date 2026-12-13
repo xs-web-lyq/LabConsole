@@ -1,10 +1,12 @@
-# 研算 · LabConsole 2.6.1
+# 研算 · LabConsole 2.6.2
 
 Windows x64 服务器上的 Fluent 使用登记和求解时间统计工具。支持多人共用 Windows 桌面，以登记人的编号区分使用者。
 
 [下载最新正式版](https://github.com/xs-web-lyq/LabConsole/releases/latest)　·　[查看版本记录](https://github.com/xs-web-lyq/LabConsole/releases)
 
 ## 使用
+
+2.6.2 修复了快速切换报表时的旧数据残留和旧月报预览临时锁定登记按钮的问题。门禁检查会重新读取本机状态，登录自启动和后台开机任务分别核实。
 
 1. 从正式版下载 `LabConsole.exe`，或解压 Windows 便携包。首次配置或从旧版迁移，请在服务器计算空闲时点击 **修复 / 更新服务**，完成 Windows 管理员确认。
 2. 在 **使用登记** 输入姓名和唯一编号。按原来的方式启动 Python、PyFluent 或 Workbench。无需逐算例填写用途，也无需更换启动命令。
@@ -39,4 +41,3 @@ python tools/verify_embedded_code.py
 生成文件位于 `便携版/<版本>/LabConsole.exe`。维护者在受信发布机执行 `python tools/sign_release.py` 生成签名清单。发布时使用 `v主版本.次版本.修订号` 标签，随正式版上传 `LabConsole.exe`、`LabConsole.exe.sha256` 和 `LabConsole.update.json`。构建和本机测试无需发布私钥。派生项目应更换仓库名和公钥。
 
 第三方组件许可见 [Fluent 事件依赖](docs/FLUENT-EVENT-NOTICES.txt) 和 [其他运行组件](docs/RUNTIME-NOTICES.txt)。
-

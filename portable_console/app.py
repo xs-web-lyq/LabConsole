@@ -47,6 +47,7 @@ def compatible_backend(version):
         "2.5.10": ("2.5.9",),
         "2.5.11": ("2.5.10", "2.5.9"),
         "2.6.1": ("2.6.0",),
+        "2.6.2": ("2.6.0", "2.6.1"),
     }
     # 2.6 introduces a separate passive accounting protocol. Older backends are
     # readable for historical reports but must not be treated as this service.
@@ -293,15 +294,44 @@ class ConsoleApp(LedgerApp):
         self.request({"action": "start", **values}, done, True)
 
     def focus_registration(self):
+        if not self.connected:
+            self.refresh()
+            return
+        if self.registered:
+            selected = next((rid for rid in self.current if self.tree.exists(rid)), None)
+            if selected:
+                self.tree.selection_set(selected)
+                self.tree.see(selected)
+                self.tree.focus_set()
+            return
         self.name_box.focus_set()
 
     def history_reports(self):
         from portable_console.solver_usage_dialog import open_solver_usage
+        if not self._reports_ready():
+            return
+        if not self.solver_mode:
+            messagebox.showinfo("批次与归档", "当前后台只提供旧版登记。可以结束旧登记、预览或导出旧月报。请在计算空闲时更新后台以启用批次归档。", parent=self.root)
+            return
+        previous = getattr(self, "solver_usage_window", None)
         view = open_solver_usage(self)
         view.tabs.select(view.batch_tab)
+        if view is previous:
+            view.refresh(reset=True)
+
+    def _reports_ready(self):
+        if self.connected:
+            return True
+        self.refresh()
+        self.status.set("本机统计服务未连接，正在重新核对。连接恢复后可查看和导出报表。")
+        return False
 
     def report_shortcut(self, period, export=False):
         from portable_console.solver_usage_dialog import open_solver_usage, current_friday
+        if not self._reports_ready():
+            return
+        if period == "month" and not self._valid_month():
+            return
         if not self.solver_mode:
             if period == "month":
                 return self.export() if export else self.preview_report()
@@ -443,11 +473,13 @@ class ConsoleApp(LedgerApp):
             top = tk.Frame(box, bg=SURFACE)
             top.pack(fill="x")
             tk.Label(top, text=title, bg=SURFACE, fg=INK, font=(FONT,11,"bold")).pack(side="left")
-            tk.Label(top, text=state, bg="#ecfdf5" if ok else "#fff7ed", fg=GREEN if ok else AMBER, font=(FONT,9,"bold"), padx=8, pady=2).pack(side="right")
+            box.badge = tk.Label(top, text=state, bg="#ecfdf5" if ok else "#fff7ed", fg=GREEN if ok else AMBER, font=(FONT,9,"bold"), padx=8, pady=2)
+            box.badge.pack(side="right")
             return box
 
-        service_ok = info["machine_enabled"] and self.connected
-        box = section("后台服务 · 开机自动运行", "已配置并已连接" if service_ok else "已配置，服务未连接" if info["machine"] else "未配置", service_ok)
+        boot_label, boot_enabled = autostart.boot_status()
+        boot_label += " · 已连接" if self.connected else " · 未连接"
+        box = section("后台服务 · 开机自动运行", boot_label, boot_enabled and self.connected)
         tk.Label(box, text="以 SYSTEM 身份在 Windows 开机约 15 秒后启动（计划任务 LabConsolePortable），无需任何人登录；同时为所有账号开启登录后弹出登记窗口。需要管理员确认一次。", bg=SURFACE, fg=MUTED, font=(FONT,9), wraplength=470, justify="left").pack(anchor="w", pady=(8,10))
         def configure():
             dialog.destroy()
@@ -463,16 +495,24 @@ class ConsoleApp(LedgerApp):
                 autostart.remember_choice()
             except OSError as exc:
                 messagebox.showerror("未能更改", str(exc), parent=dialog)
-            self.update_autostart()
+            actual = self.update_autostart()
+            if actual is None:
+                enabled.set(user_ok)
+                box.badge.configure(text="状态待核实", bg="#fff7ed", fg=AMBER)
+            else:
+                active = actual["machine_enabled"] or actual["user"]
+                enabled.set(active)
+                box.badge.configure(text="已开启" if active else "未开启",
+                    bg="#ecfdf5" if active else "#fff7ed", fg=GREEN if active else AMBER)
         check = ttk.Checkbutton(box, text="仅当前 Windows 账号，无需管理员", variable=enabled, command=toggle)
         check.pack(anchor="w", pady=(8,0))
         if info["machine_enabled"]:
             check.configure(state="disabled")
             note = "管理员已为全部账号开启，无需单独设置。"
         elif info["machine"]:
-            note = "全部账号的登录项已在任务管理器中被禁用；点击上方“修复开机任务”可恢复。"
+            note = "全员登录项在任务管理器中已禁用。管理员可在空闲时通过上方按钮修复。"
         else:
-            note = "未配置后台服务时，窗口打开后会提示修复服务。"
+            note = "此选项仅管理登录后打开登记窗口，后台开机任务需另行配置。"
         tk.Label(box, text=note, bg=SURFACE, fg=MUTED, font=(FONT,9), wraplength=470, justify="left").pack(anchor="w", pady=(4,0))
         ttk.Button(body, text="关闭", command=dialog.destroy).pack(anchor="e", pady=(4,0))
         dialog.update_idletasks()
@@ -744,13 +784,24 @@ class ConsoleApp(LedgerApp):
             return
         self.refresh()
 
-    def preview_report(self):
+    def _valid_month(self):
         month = self.month.get().strip()
         try:
-            datetime.strptime(month, "%Y-%m")
+            date = datetime.strptime(month, "%Y-%m")
+            if date.strftime("%Y-%m") != month or not 2000 <= date.year <= 2099:
+                raise ValueError()
         except ValueError:
             messagebox.showinfo("月份格式", "请按 YYYY-MM 填写月份，例如 2026-10。")
+            return False
+        if month > datetime.now(TZ).strftime("%Y-%m"):
+            messagebox.showinfo("月份范围", "请选择本月或更早的月份。", parent=self.root)
+            return False
+        return True
+
+    def preview_report(self):
+        if not self._valid_month():
             return
+        month = self.month.get().strip()
         window = getattr(self, "report_window", None)
         if window and window.window.winfo_exists():
             window.window.lift()
@@ -887,14 +938,23 @@ class ConsoleApp(LedgerApp):
         self.refresh()
 
     def settings(self):
-        info = getattr(self, "gate_info", {})
-        if not self.connected or info.get("unavailable"):
+        if self.busy:
+            self.root.after(150, self.settings)
+            return
+        self.request({"action":"list"}, self._show_gate_status,
+                     failure=lambda _error:self._show_gate_status({}))
+
+    def _show_gate_status(self, data):
+        info = data.get("gate") or {"unavailable": True}
+        registered = bool(data.get("registered"))
+        self.set_gate_banner(info, registered)
+        if info.get("unavailable"):
             detail = "本机服务未连接，暂时无法确认旧门禁状态。"
         elif any(info.get(k) for k in ("needs_recovery", "enabled", "stale")):
             detail = "发现旧版启动规则或残留。请在计算空闲后由管理员核对，再使用“修复 / 更新服务”清理本工具的旧规则。"
         else:
             detail = "未发现本工具记录的旧拦截规则。"
-        state = "已登记" if self.registered else "未登记"
+        state = "状态待核实" if "registered" not in data else "已登记" if registered else "未登记"
         messagebox.showinfo("ANSYS 门禁 · 状态检查",
             f"{detail}\n\n当前登录会话 {state}。新版只在控制台提示登记，Fluent、Python 和 Workbench 启动无需许可。\n\n本次查看不修改系统设置。", parent=self.root)
 

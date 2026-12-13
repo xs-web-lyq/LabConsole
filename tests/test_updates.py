@@ -75,7 +75,7 @@ def test_redirect_must_remain_on_github(bad):
     "hydra_pmi_proxy.exe", "mpiexec.exe", None])
 def test_busy_or_unknown_postpones_before_mutations(monkeypatch, name):
     from portable_console import runtime
-    monkeypatch.setattr(u.psutil,"process_iter",lambda *a:[SimpleNamespace(pid=9999999,info={"name":name})])
+    monkeypatch.setattr(u,"process_names",lambda: [name])
     monkeypatch.setattr(runtime,"ensure_runtime",lambda:pytest.fail("must not install"))
     with pytest.raises(u.UpdateError):
         runtime.setup_host()
@@ -87,7 +87,7 @@ def test_recheck_after_download_defers_before_any_write(monkeypatch, signed):
     monkeypatch.setattr(platform, "admin", lambda: True)
     monkeypatch.setattr(platform, "prepare_data", lambda: pytest.fail("busy"))
     scans = iter(["explorer.exe","python.exe"])
-    monkeypatch.setattr(u.psutil, "process_iter", lambda *a:[SimpleNamespace(pid=9999999,info={"name":next(scans)})])
+    monkeypatch.setattr(u, "process_names", lambda: [next(scans)])
     with pytest.raises(u.UpdateError, match="暂缓"):
         u.install("2.6.10",signed[0]["sha256"])
 

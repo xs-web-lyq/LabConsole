@@ -52,6 +52,35 @@ def describe(info):
     return "未开启"
 
 
+def boot_status():
+    """Read the machine task independently of the per-login Run values."""
+    try:
+        from pathlib import Path
+        from win32com.client import Dispatch
+        from portable_console.platform import data_dir
+        scheduler = Dispatch("Schedule.Service")
+        scheduler.Connect()
+        task = scheduler.GetFolder("\\").GetTask(MACHINE_NAME)
+        definition = task.Definition
+        actions = definition.Actions
+        if actions.Count != 1:
+            return "任务配置待核实", False
+        action = actions.Item(1)
+        executable = Path(action.Path)
+        if (executable.name.lower() != "labconsole.exe" or
+                executable.parent.parent != data_dir()/"runtime" or action.Arguments.strip() != "--host"):
+            return "任务归属待核实", False
+        triggers = definition.Triggers
+        boot = any(triggers.Item(i).Type == 8 and triggers.Item(i).Enabled for i in range(1, triggers.Count+1))
+        if not task.Enabled or not boot:
+            return "开机任务未启用", False
+        return "已配置开机任务", True
+    except Exception:
+        # A user desktop may lack task read permissions. It is unsafe to
+        # infer installation or task health from an HKLM Run value alone.
+        return "开机任务待核实", False
+
+
 def user_command():
     return subprocess.list2cmdline(command()+["--ui"])
 

@@ -8,7 +8,6 @@ import sys
 import uuid
 from urllib import request, parse, error
 
-import psutil
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.exceptions import InvalidSignature
 
@@ -26,24 +25,51 @@ class UpdateError(Exception):
     pass
 
 
+def process_names():
+    """Fresh Windows process image names without opening protected processes."""
+    import ctypes as c
+    from ctypes import wintypes as w
+    class Entry(c.Structure):
+        _fields_ = [("size",w.DWORD), ("usage",w.DWORD), ("pid",w.DWORD),
+                    ("heap",c.c_size_t), ("module",w.DWORD), ("threads",w.DWORD),
+                    ("parent",w.DWORD), ("priority",w.LONG), ("flags",w.DWORD),
+                    ("name",w.WCHAR * 260)]
+    kernel=c.WinDLL("kernel32",use_last_error=True)
+    snapshot=kernel.CreateToolhelp32Snapshot
+    snapshot.argtypes=[w.DWORD,w.DWORD]
+    snapshot.restype=w.HANDLE
+    first,advance=kernel.Process32FirstW,kernel.Process32NextW
+    for function in (first,advance):
+        function.argtypes=[w.HANDLE,c.POINTER(Entry)]
+        function.restype=w.BOOL
+    kernel.CloseHandle.argtypes=[w.HANDLE]
+    handle=snapshot(2,0)  # TH32CS_SNAPPROCESS
+    if handle==w.HANDLE(-1).value:
+        raise c.WinError(c.get_last_error())
+    try:
+        entry=Entry()
+        entry.size=c.sizeof(entry)
+        found=first(handle,c.byref(entry))
+        result=[]
+        while found:
+            if entry.pid not in (0,4,os.getpid()):
+                result.append(entry.name)
+            found=advance(handle,c.byref(entry))
+        if c.get_last_error()!=18:  # ERROR_NO_MORE_FILES
+            raise c.WinError(c.get_last_error())
+        return result
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def require_idle():
     """Only refuse this installation. Never signal another process."""
     try:
-        # Cached Process objects can outlive a PID. Refresh before each
-        # maintenance decision, especially after network or UAC delays.
-        if hasattr(psutil.process_iter, "cache_clear"):
-            psutil.process_iter.cache_clear()
-        checked = 0
-        for proc in psutil.process_iter(["name"]):
-            if proc.pid in (0, 4, os.getpid()):
-                continue
-            name = proc.info["name"]
-            if not name:
-                raise ValueError()
-            checked += 1
-            if _PROTECTED.fullmatch(name):
+        names=process_names()
+        for name in names:
+            if name and _PROTECTED.fullmatch(name):
                 raise UpdateError("检测到 Fluent、MPI、Workbench 或 Python 进程。为保护计算，已暂缓更新。请在任务自然结束后重试。")
-        if not checked:
+        if not names or not all(names):
             raise ValueError()
     except UpdateError:
         raise

@@ -204,6 +204,13 @@ class SolverUsageWindow:
         self.report_tree = self.table(self.report_tab, (("student", "姓名", 125), ("id", "学号", 130),
             ("automatic", "自动观测小时", 150), ("manual", "人工确认小时", 150),
             ("total", "并集总小时", 150), ("pending", "待核实", 160)))
+        self.period_value.trace_add("write", self.clear_preview)
+        self.period.trace_add("write", self.clear_preview)
+
+    def clear_preview(self, *_args):
+        self.report_tree.delete(*self.report_tree.get_children())
+        self.chart.delete("all")
+        self.report_note.set("已切换统计期间，请读取报表。")
 
     def set_buttons(self, enabled):
         for button in self.buttons:
@@ -382,6 +389,13 @@ class SolverUsageWindow:
 
         def display(result):
             report = result["report"]
+            if hasattr(self, "chart"):
+                try:
+                    current = period_body("solver_report",self.selected_period(),self.period_value.get().strip())
+                except ValueError:
+                    return
+                if current != body:
+                    return
             if hasattr(self, "chart"):
                 self.draw_chart(report.get("summary", []))
             self.report_tree.delete(*self.report_tree.get_children())

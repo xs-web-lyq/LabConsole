@@ -174,7 +174,17 @@ class App:
                 messagebox.showinfo("导出完成", "已导出两个 CSV 文件：\n" + "\n".join(str(p) for p in paths) + "\n\n跨月自动拆分；同一学生的重叠登记已在汇总中去重。")
             except OSError as exc:
                 messagebox.showerror("无法保存报表", str(exc))
-        self.request({"action": "report", "month": self.month.get().strip()}, save, True)
+        month = self.month.get().strip()
+        def fetch():
+            if self.busy:
+                self.root.after(150, fetch)
+                return
+            if hasattr(self, "solver_mode"):
+                self.request({"action":"report","month":month}, save,
+                    failure=lambda error:messagebox.showerror("月报读取失败", str(error), parent=self.root))
+            else:
+                self.request({"action":"report","month":month}, save)
+        fetch()
 
 
 def run(pipe, smoke=False):

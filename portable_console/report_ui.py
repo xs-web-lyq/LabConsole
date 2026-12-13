@@ -4,6 +4,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 from portable_console.report_chart import render, preview_name
+from local_usage.store import TZ
 
 BG, INK, MUTED = "#f4f7fb", "#0f1f36", "#64748b"
 FONT = "Microsoft YaHei UI"
@@ -40,12 +41,15 @@ class ReportWindow:
         self.load(month)
 
     def load(self, month):
-        if month > datetime.now().strftime("%Y-%m"):
+        if month > datetime.now(TZ).strftime("%Y-%m") or month < "2000-01":
+            messagebox.showinfo("月份范围", "请选择 2000 年 1 月至本月之间的月份。", parent=self.window)
             return
         self.month = month
+        self.report = self.image = None
+        self.canvas.configure(image="", text="正在生成预览…")
         self.title.configure(text=month)
         def show(data):
-            if not self.window.winfo_exists():
+            if not self.window.winfo_exists() or self.month != month:
                 return
             self.report = data["report"]
             try:
@@ -56,12 +60,15 @@ class ReportWindow:
                 return
             self.fit()
         def ask():
-            if not self.window.winfo_exists():
+            if not self.window.winfo_exists() or self.month != month:
                 return
             if self.app.busy:  # The shared connection is refreshing; try again shortly.
                 self.window.after(200, ask)
                 return
-            self.app.request({"action": "report", "month": month}, show, True)
+            def failed(error):
+                if self.window.winfo_exists() and self.month == month:
+                    self.canvas.configure(image="", text="月报读取失败，请重试。"+str(error))
+            self.app.request({"action": "report", "month": month}, show, failure=failed)
         ask()
 
     def fit(self):
