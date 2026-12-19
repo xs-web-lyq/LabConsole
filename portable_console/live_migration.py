@@ -315,14 +315,34 @@ def _login(target):
         winreg.SetValueEx(handle,MACHINE_NAME,0,winreg.REG_SZ,subprocess.list2cmdline([str(target),"--ui"]))
 
 
+class ProbeTimeout(TimeoutError):
+    """Busy is distinct from an absent pipe. Never infer a passive host has exited."""
+
+    def __init__(self, pipe, before_connect):
+        self.before_connect = before_connect
+        label = "新版统计后台" if pipe == PIPE else "旧版登记后台"
+        super().__init__(label + "持续繁忙，暂时无法核验。请关闭多余的控制台窗口，稍后重试。无需停止计算。")
+
+
 def _probe(root, pipe=PIPE):
     from agent.ipc import call
-    try:
-        return call(pipe,{"action":"upgrade_status"},expected_server_root=root/"runtime",timeout_ms=3000)
-    except Exception as exc:
-        if getattr(exc,"winerror",None) in (2,3,53) or isinstance(exc,FileNotFoundError):
-            return None
-        raise
+    # A 2.5 host serves only one client at a time. An expensive list refresh
+    # can hold it for several seconds. Only this read-only RPC may be retried.
+    before_connect = True
+    for delay, timeout in ((0, 3000), (.15, 9000), (.35, 17000)):
+        if delay:
+            time.sleep(delay)
+        try:
+            return call(pipe, {"action":"upgrade_status"}, expected_server_root=root/"runtime",
+                        timeout_ms=timeout)
+        except Exception as exc:
+            code = getattr(exc, "winerror", None)
+            if code in (2, 3, 53) or isinstance(exc, FileNotFoundError):
+                return None
+            if not isinstance(exc, TimeoutError) and code not in (121, 231):
+                raise
+            before_connect = before_connect and code == 121 and getattr(exc, "funcname", "") == "WaitNamedPipe"
+    raise ProbeTimeout(pipe, before_connect)
 
 
 def _wait_ready(root, key, info, timeout=120):
@@ -366,6 +386,8 @@ def _handover(root):
     scheduler,tasks=_task_folder()
     existing=_existing(tasks,root)
     live=_probe(root)
+    busy_image = None
+    expected_device = None
     if key:
         folder=ledger_dir(root,key)
         info=json.loads((folder/"import.json").read_text(encoding="utf-8"))
@@ -381,6 +403,22 @@ def _handover(root):
         from agent.ipc import ServiceRequestError
         try:
             old=_probe(root,old_pipe)
+        except ProbeTimeout as exc:
+            # Only the *legacy* pre-connect timeout can use independent,
+            # protected evidence. Never skip an explicit rejection, a device
+            # mismatch, a response timeout or an uncertain passive host.
+            if not exc.before_connect:
+                raise
+            from portable_console.legacy_boot import verified_running_legacy
+            busy_image = verified_running_legacy(tasks, root)
+            if not busy_image:
+                raise
+            with _reader(root/"usage.db") as db:
+                original = _source(db)
+            if not original["old_schema"] or not original["device_id"]:
+                raise
+            expected_device = original["device_id"]
+            old = None
         except ServiceRequestError as exc:
             # Early 2.5 services did not support this read-only request.
             if not any(text in str(exc) for text in ("不支持的操作","未知操作","未知请求")):
@@ -394,8 +432,14 @@ def _handover(root):
             create_protected_directory(parent)
         folder=ledger_dir(root,key)
         create_protected_directory(folder)
-        info=snapshot(root/"usage.db",folder,(old or {}).get("device_id"),protected=True)
+        if old:
+            expected_device = old["device_id"]
+        info=snapshot(root/"usage.db",folder,expected_device,protected=True)
         info["source_version"]=(old or {}).get("version","unknown")
+        if busy_image:
+            if info["declarations"] != original["declarations"] or info["rows"] != original["rows"]:
+                raise ValueError("旧后台繁忙期间登记发生变化，未切换。请暂停在旧窗口登记后重试。")
+            info["source_check"]="protected-legacy-task"
         _protected_json(folder/"import.json",info)
         _protected_json(folder/"pending.json",dict(until=time.time()+240))
     target=_install_image(root)
@@ -430,6 +474,8 @@ def _handover(root):
         task=_register(scheduler,tasks,target,key,existing)
         task.Run("")
         _wait_ready(root,key,info)
+        if busy_image and (active_key(root) or verified_running_legacy(tasks, root) != busy_image):
+            raise ValueError("迁移期间旧版任务或账本标记发生变化，未禁用旧任务。请核实后再试。")
         if not active_key(root):
             check_source(root/"usage.db",info)
             _check_gate(root,folder)
@@ -454,7 +500,7 @@ def _handover(root):
         raise
 
 
-def migrate():
+def migrate(*, disable_only=False):
     from portable_console.platform import admin
     if not admin() or not getattr(sys,"frozen",False):
         raise PermissionError("在线迁移需要以管理员权限运行正式程序。")
@@ -475,7 +521,13 @@ def migrate():
                 time.sleep(.2)
         if (root/".console-data").read_bytes()!=b"LabConsole-v2" or not (root/"runtime").is_dir():
             raise ValueError("无法核实旧版控制台目录。")
-        return _handover(root)
+        from portable_console.legacy_boot import retire
+        if disable_only:
+            # Already migrated: never take another snapshot, change the login
+            # entry or restart either host merely to update a boot flag.
+            return {"legacy_boot": retire(root)}
+        info = _handover(root)
+        return dict(info, legacy_boot=retire(root))
     finally:
         handle.Close()
 

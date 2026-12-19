@@ -303,6 +303,10 @@ class SolverLedger:
                 if instance["generation"]:
                     self._gap(db,batch_id,instance_id,instance["last_seen"],"observer_reconnected")
             raw_at=at
+            if event.get("evidence_changed") and instance["state"]=="running":
+                self._close_interval(db,instance_id)
+                self._gap(db,batch_id,instance_id,instance["last_seen"],"evidence_changed")
+                instance={**dict(instance),"state":"unknown"}
             clock_bad = at < instance["last_seen"]
             if mono is not None and instance["monotonic_ns"] is not None and generation == instance["generation"]:
                 delta = (mono-instance["monotonic_ns"])/1_000_000_000
@@ -383,6 +387,58 @@ class SolverLedger:
             self._save_request(db,request_id,"assign",fingerprint,result)
             return result
 
+    def claim(self, owner, token, ids, student_id, student, request_id):
+        """Atomic, audited attribution of already observed batches. Never starts a declaration."""
+        if (not isinstance(ids,list) or not 1<=len(ids)<=100 or
+                any(not isinstance(i,str) or not 1<=len(i)<=200 for i in ids) or len(set(ids))!=len(ids)):
+            raise ValueError("请选择本页 1 至 100 个不同的待认领批次")
+        student_id=field(student_id,"学号或唯一编号",40).upper()
+        student=field(student,"姓名",60)
+        payload=dict(owner=owner.casefold(),ids=sorted(ids),student_id=student_id,student=student)
+        with self.lock,self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            fingerprint,prior=self._request(db,request_id,"claim",payload)
+            if prior is not None:
+                return prior
+            if db.execute("SELECT 1 FROM entries WHERE student_id=? AND student<>?",(student_id,student)).fetchone():
+                raise ValueError("该编号已有其他姓名，请核对")
+            for bid in ids:
+                row=db.execute("""SELECT b.registration_id,a.batch_id FROM solver_batches b
+                    LEFT JOIN solver_assignments a ON a.batch_id=b.batch_id WHERE b.batch_id=?""",(bid,)).fetchone()
+                if (not row or row[0] is not None or row[1] is not None or
+                        db.execute("SELECT 1 FROM solver_intervals WHERE batch_id=? AND registration_id IS NOT NULL",(bid,)).fetchone()):
+                    raise ValueError("批次不存在或已有关联，未更改任何归属。请刷新后核对")
+            now=finite(self.clock())
+            reg=dict(id=str(uuid.uuid4()),student_id=student_id,student=student,owner=owner,
+                     purpose="",started=now,ended=now,note="批次认领，仅归属已观测证据",session_token=token,
+                     tracked=1,control_active=0,last_seen=now)
+            db.execute("""INSERT INTO entries(id,student_id,student,owner,purpose,started,ended,note,session_token,tracked,control_active,last_seen)
+                VALUES(:id,:student_id,:student,:owner,:purpose,:started,:ended,:note,:session_token,:tracked,:control_active,:last_seen)""",reg)
+            rid=reg["id"]
+            db.execute("INSERT INTO solver_registrations VALUES(?,?,0)",(rid,now))
+            self.store.audit(db,reg,owner,now)
+            for bid in ids:
+                db.execute("""INSERT INTO solver_assignments SELECT batch_id,?,boot,?,?,'batch_claim'
+                        FROM solver_batches WHERE batch_id=?""",(rid,owner,now,bid))
+                db.execute("UPDATE solver_batches SET registration_id=? WHERE batch_id=?",(rid,bid))
+                db.execute("UPDATE solver_intervals SET registration_id=? WHERE batch_id=? AND registration_id IS NULL",(rid,bid))
+            result=dict(registration_id=rid,count=len(ids))
+            self._bump(db)
+            self._save_request(db,request_id,"claim",fingerprint,result)
+            return result
+
+    def observation_counts(self):
+        with self.store.connect() as db:
+            row=db.execute("""SELECT count(*) total,
+                count(CASE WHEN registration_id IS NULL THEN 1 END) unassigned,
+                count(CASE WHEN registration_id IS NULL AND live=1 THEN 1 END) active_unassigned,
+                count(CASE WHEN live=1 THEN 1 END) live,
+                count(CASE WHEN live=1 AND state='unknown' THEN 1 END) unknown,
+                count(CASE WHEN live=1 AND state='running' THEN 1 END) running
+                FROM (SELECT b.registration_id,b.state,EXISTS(SELECT 1 FROM solver_instances i
+                WHERE i.batch_id=b.batch_id AND i.closed=0) live FROM solver_batches b)""").fetchone()
+            return dict(row)
+
     def restored_assignments(self):
         with self.store.connect() as db:
             return dict(db.execute("""SELECT batch_id,registration_id FROM solver_assignments WHERE boot=?
@@ -416,7 +472,11 @@ class SolverLedger:
             row = db.execute("SELECT * FROM entries WHERE id=?",(assigned,)).fetchone() if assigned else None
             if not row or row["owner"].casefold() != owner.casefold():
                 raise ValueError("请选择本 Windows 账号的原提交登记进行确认")
-            if row["started"] > started:
+            # A claim records the decision time. It is not the beginning of
+            # the batch. Only this specific claimed batch allows earlier review.
+            if row["started"] > started and not db.execute(
+                    "SELECT 1 FROM solver_assignments WHERE batch_id=? AND registration_id=? AND reason='batch_claim'",
+                    (batch_id,assigned)).fetchone():
                 raise ValueError("确认时间不能早于人员登记")
             if batch["registration_id"] is None:
                 db.execute("UPDATE solver_batches SET registration_id=? WHERE batch_id=?",(assigned,batch_id))
@@ -563,6 +623,8 @@ class SolverLedger:
         value=self.snapshot()
         registrations={r["registration_id"]:r for r in value["registrations"]}
         groups={}; details=[]
+        unassigned=[]
+        unknown_batches=set()
         # Build each batch's clipped union once. Querying that union by binary
         # search also avoids gaps x intervals work within a long-lived batch.
         spans_by_batch={}
@@ -608,6 +670,10 @@ class SolverLedger:
         for interval in value["intervals"]:
             reg=registrations.get(interval["registration_id"])
             if not reg:
+                left,right=max(begin,interval["started"]),min(end,interval["confirmed_until"])
+                if right>left:
+                    unassigned.append((left,right))
+                    unknown_batches.add(interval["batch_id"])
                 continue
             left,right=max(begin,interval["started"]),min(end,interval["confirmed_until"])
             if right<=left:
@@ -629,6 +695,7 @@ class SolverLedger:
         summary.sort(key=lambda r:(-r["total_hours"],r["student_id"]))
         return dict(basis=BASIS,timezone="Asia/Shanghai",period=period,label=label,begin=begin,end=end,effective_from=self.effective_from,
                     coverage="partial" if begin<self.effective_from or pending_batches or any(b["registration_id"] is None and b["started"]<end and b["last_seen"]>=begin for b in value["batches"]) else "observed",
+                    unassigned_hours=union_seconds(unassigned)/3600,unassigned_batches=len(unknown_batches),
                     ledger_revision=value["ledger_revision"],summary=summary,details=details[:detail_limit] if detail_limit is not None else details,
                     details_total=len(details),details_truncated=detail_limit is not None and len(details)>detail_limit)
 

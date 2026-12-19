@@ -1,9 +1,8 @@
 """Verify the passive 2.6 deliverable using only owned Test pipes and temp data.
 
 Never installs/repairs a host, changes IFEO, calls a solver-control API, or finds
-and kills a process by name. The native monitor may query existing processes
-and subscribe to its existing read-only event source. Existing batches remain
-unassigned. Synthetic evidence is seeded before the temporary host starts.
+and kills a process by name. The isolated host uses an empty scanner. The verifier
+collects a read-only process baseline for comparison. Synthetic evidence is seeded before the temporary host starts.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -250,7 +249,7 @@ def verify_executable(exe):
         assert required in pyz.toc, "Missing passive module: " + required
     return dict(sha256=original, x64_as_invoker=True, campus_network_modules_absent=True,
                 embedded_config_absent=True, passive_modules_present=True,
-                local_readonly_fluent_grpc_expected=True)
+                local_readonly_fluent_grpc_expected=False)
 
 
 def main():
@@ -287,7 +286,7 @@ def main():
                 environment["PATH"] = str(Path(os.environ["SystemRoot"])/"System32")
             expected = seed_evidence(folder)
             result["real_fluent_process_baseline"] = fluent_baseline()
-            result["monitor_limitation"] = "May query existing processes/read-only events; no solver-control RPC or state query is issued by this verifier"
+            result["monitor_limitation"] = "Isolated test host uses an empty scanner. No solver stream or control RPC is opened."
             server_root = exe.parent if exe else None
             host = gui = offline = None
             try:

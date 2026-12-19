@@ -16,6 +16,50 @@ from portable_console.solver_ledger import BASIS, CAPABILITIES, SolverLedger, pe
 from portable_console.version import VERSION
 
 
+# Expose only these descriptions, never raw observer messages or file paths.
+_OBSERVATION = {
+    "existing_endpoint_unavailable":"缺少可用事件接口，尚无连续日志进度",
+    "instance_identity_unknown":"进程身份待核实",
+    "instance_login_identity_conflict":"Windows 登录身份冲突",
+    "instance_process_visibility_unknown":"进程状态不可见",
+    "process_scan_unavailable":"进程扫描暂不可用",
+    "server_info_nonlocal_endpoint":"接口不属于已核实的本机进程",
+    "endpoint_identity_unconfirmed":"事件接口身份未核实",
+    "server_info_unavailable":"事件接口信息无法读取",
+    "server_info_incomplete":"事件接口信息不完整",
+    "observer_dependency_unavailable":"事件采集依赖不可用",
+    "observer_capacity_unavailable":"事件连接数已满",
+    "grpc_unauthenticated":"事件接口认证失败",
+    "grpc_permission_denied":"事件接口拒绝访问",
+    "grpc_unavailable":"事件接口暂不可用",
+    "connect_timeout":"连接事件接口超时",
+    "connected_state_unconfirmed":"已连接，等待求解事件",
+    "observer_transport_failure":"事件通信异常",
+    "event_stream_closed":"事件流中断",
+    "calculations_started":"Fluent 开始事件",
+    "calculations_resumed":"Fluent 恢复事件",
+    "calculations_paused":"Fluent 暂停事件",
+    "calculations_ended":"Fluent 结束事件",
+    "calculation_progress":"Fluent 求解进度事件",
+    "transcript_progress":"自动日志连续进度",
+    "transcript_discontinued":"自动日志进度中断，等待新的求解证据",
+    "clock_discontinuity":"系统时间不连续",
+}
+
+
+def describe_observations(snapshot):
+    result={}
+    for item in snapshot.get("instances",[]):
+        row=result.setdefault(item.get("batch_id"),dict(live_instances=0,observations=[]))
+        if item.get("closed"):
+            continue
+        row["live_instances"]+=1
+        reason=_OBSERVATION.get(item.get("reason"),"等待可靠求解证据")
+        if reason not in row["observations"]:
+            row["observations"].append(reason)
+    return result
+
+
 def backup_before_migration(folder):
     path=Path(folder)/"usage.db"
     if not path.is_file():
@@ -67,6 +111,7 @@ class MonitorService(LocalService):
         self._last_report_at=None
         self._report_lock=threading.Lock()
         self._downloads={}
+        self._previews={}
         if monitor_factory is None:
             from portable_console.passive_monitor import PassiveMonitor
             monitor_factory=PassiveMonitor
@@ -238,18 +283,43 @@ class MonitorService(LocalService):
             # this page only. Historical IDs remain usable by the ID endpoint.
             finishable=list(dict.fromkeys([*ids,*[r["id"] for r in page
                 if r["owner"].casefold()==owner.casefold() and not r["archived"]]]))
-            return dict(owner=owner,entries=page,total=len(rows),has_more=offset+limit<len(rows),offset=offset,
+            return dict(owner=owner,observation=self.ledger.observation_counts(),entries=page,total=len(rows),has_more=offset+limit<len(rows),offset=offset,
                         active_count=sum(bool(r["control_active"]) for r in rows),server=self.store.meta,now=self.clock(),
                         current_ids=ids,finishable_ids=finishable,registered=bool(ids),legacy_current_ids=[],legacy_handoff_ids=[],legacy_pending_ids=[],
                         version=VERSION,capabilities=CAPABILITIES,basis=BASIS,gate=self.gate_state(),
                         monthly=dict(directory=str(self.folder/"reports"/"solver"),error=self.last_error),monitor_only=True)
         if action=="solver_list":
             offset,limit=self._page(body)
-            rows=self.ledger.batches(bool(body.get("include_archived",False)),body.get("entry_id"))
+            archived=bool(body.get("include_archived",False))
+            live=bool(body.get("include_live",False))
+            rows=self.ledger.batches(archived or live,body.get("entry_id"))
             registrations=[r for r in self.ledger.registrations(True) if r["owner"].casefold()==owner.casefold()]
             controllers=self.monitor.pending_controllers(owner,token) if hasattr(self.monitor,"pending_controllers") else []
-            return dict(batches=rows[offset:offset+limit],controllers=controllers,registrations=registrations[:200],registrations_total=len(registrations),registrations_truncated=len(registrations)>200,
+            states=describe_observations(self.ledger.monitor_state() or {})
+            for row in rows:
+                row.update(states.get(row["batch_id"],dict(live_instances=0,observations=[])))
+            if live and not archived:
+                rows=[row for row in rows if not row.get("archived") or row["live_instances"]]
+            if body.get("unassigned_only"):
+                rows=[row for row in rows if not row.get("registration_id")]
+            rows.sort(key=lambda r:(not r.get("live_instances"),r["state"]!="running",-r["last_seen"],r["batch_id"]))
+            return dict(claim_supported=True,version=VERSION,batches=rows[offset:offset+limit],controllers=controllers,registrations=registrations[:200],registrations_total=len(registrations),registrations_truncated=len(registrations)>200,
                         total=len(rows),has_more=offset+limit<len(rows),now=self.clock(),basis=BASIS)
+        if action=="solver_claim":
+            ids=body.get("batch_ids")
+            if not isinstance(ids,list) or not 1<=len(ids)<=100 or any(not isinstance(bid,str) for bid in ids):
+                raise ValueError("请选择本页待认领批次")
+            with self.lock:
+                for bid in ids:
+                    if hasattr(self.monitor,"check_assignment"):
+                        self.monitor.check_assignment(bid,owner,token)
+                result=self.ledger.claim(owner,token,ids,body.get("student_id"),body.get("student"),body.get("request_id"))
+                self.dirty.set()
+                for bid in ids:
+                    for event in self.monitor.confirm_batch(bid,dict(id=result["registration_id"])):
+                        self.ledger.consume(event)
+                self.ledger.save_monitor_state(self.monitor.snapshot_state())
+                return result
         if action=="solver_assign":
             bid=body.get("batch_id")
             if not isinstance(bid,str):
@@ -302,7 +372,25 @@ class MonitorService(LocalService):
                         self._downloads.pop(next(iter(self._downloads)))
                     self._downloads[key]=(owner,token,time.monotonic()+900,tuple(result["files"]))
                 return {**result,"ticket":key}
-            report=self.ledger.report(detail_limit=200,**options)
+            if "detail_student" in body:
+                offset,limit=self._page(body)
+                with self._report_lock:
+                    cache=self._previews.get(body.get("detail_ticket"))
+                if not cache or cache[:3]!=(owner,token,options) or cache[3]<time.monotonic():
+                    raise ValueError("预览已失效，请重新读取报表")
+                details=[r for r in cache[5] if r["student_id"]==body["detail_student"]]
+                return dict(details=details[offset:offset+limit],total=len(details),revision=cache[4])
+            report=self.ledger.report(detail_limit=None,**options)
+            rows=report["details"]
+            if len(rows)>200:
+                report.update(details=rows[:200],details_truncated=True)
+                if len(rows)<=25000:
+                    key=uuid.uuid4().hex
+                    with self._report_lock:
+                        if len(self._previews)>=4:
+                            self._previews.pop(next(iter(self._previews)))
+                        self._previews[key]=(owner,token,options,time.monotonic()+600,report["ledger_revision"],rows)
+                    report.update(detail_ticket=key,detail_pages=True)
             summary=report["summary"]
             return dict(report={**report,"summary":summary[:200],"summary_total":len(summary),"summary_truncated":len(summary)>200})
         if action=="task_list":

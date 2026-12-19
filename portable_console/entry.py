@@ -3,20 +3,34 @@ import sys
 from pathlib import Path
 
 
+def _migration_result(disable_only=False):
+    from portable_console.live_migration import migrate
+    from tkinter import messagebox
+    result = migrate(disable_only=disable_only)
+    ok, note = result["legacy_boot"]
+    title = "旧版后台开机自启" if disable_only else "运行中迁移完成"
+    if not disable_only:
+        if result.get("source_check") == "protected-legacy-task":
+            note = "旧后台持续繁忙，已核验旧版任务和本机账本快照。\n" + note
+        note = (f"已核对并归档 {result['rows']} 条旧登记，保留原账本。\n" + note +
+                "\n请只在新版登记。交接桌面前，到“批次与归档”核对原脚本归属。")
+    if not ok:
+        note += "\n请到“开机自启动”重新核验。无需停止计算或重复迁移。"
+    (messagebox.showinfo if ok else messagebox.showwarning)(title, note)
+    # A committed migration must not be treated as a failed binary install.
+    return 1 if disable_only and not ok else 0
+
+
 def main():
     if sys.argv[1:]==["--migrate-live"]:
-        from portable_console.live_migration import migrate
-        result=migrate()
-        from tkinter import messagebox
-        messagebox.showinfo("运行中迁移完成",
-            f"已核对并归档 {result['rows']} 条旧登记。原账本保留，旧后台未停止。\n"
-            "请只在新版登记。原有任务无需重启。交接桌面前，请到“批次与归档”点“关联脚本 / 原登记人”，核对未能自动识别的脚本。")
-        return 0
+        return _migration_result()
+    if sys.argv[1:]==["--disable-legacy-boot"]:
+        return _migration_result(disable_only=True)
     if len(sys.argv)==3 and sys.argv[1]=="--live-host":
         from portable_console.live_migration import host
         host(sys.argv[2])
         return 0
-    if any(flag in sys.argv for flag in ("--migrate-live","--live-host")) and "--gate" not in sys.argv:
+    if any(flag in sys.argv for flag in ("--migrate-live","--live-host","--disable-legacy-boot")) and "--gate" not in sys.argv:
         raise ValueError("迁移参数不能与其他模式混用")
     if "--legacy-recovery" in sys.argv and any(flag in sys.argv for flag in
             ("--gate", "--gate-target", "--gate-elevated", "--gate-cwd", "--gate-grant", "--usage-group-keeper")):
@@ -72,6 +86,9 @@ def main():
     if args.setup_host:
         if not admin():
             raise PermissionError("首次准备本机服务需要管理员权限")
+        from portable_console.live_migration import active_key
+        if active_key():
+            return _migration_result()
         from portable_console.runtime import setup_host
         setup_host()
         from tkinter import messagebox
@@ -84,11 +101,11 @@ def main():
         if args.test_data and (args.test_data/"import.json").is_file() and args.test_data.parent.name=="passive":
             # The isolated verifier can exercise the same migration lifecycle
             # with a temporary ledger and its own private test pipe.
-            run(args.test_data,args.pipe,migration=valid_key(args.test_data.name))
+            run(args.test_data,args.pipe,migration=valid_key(args.test_data.name),isolated=True)
         elif not args.test_data and active_key():
             raise ValueError("本机已迁移，请使用独立旁路后台，禁止启动旧账本。")
         else:
-            run(args.test_data or data_dir(),args.pipe)
+            run(args.test_data or data_dir(),args.pipe,isolated=bool(args.test_data))
     elif args.settings or args.smoke_settings:
         if not args.smoke_settings and not admin():
             raise PermissionError("查看本机服务设置需要管理员权限")

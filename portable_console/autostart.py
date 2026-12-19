@@ -84,6 +84,22 @@ def boot_status():
         return "开机任务待核实", False
 
 
+def legacy_boot_status():
+    """Read-only display. Access denied is common for a non-admin client."""
+    try:
+        from portable_console import live_migration
+        from portable_console.legacy_boot import _get
+        scheduler, tasks = live_migration._task_folder()
+        task = _get(tasks, MACHINE_NAME)
+        if task is None:
+            return "未找到旧任务", True
+        if not task.Enabled:
+            return "已禁用", True
+        return "已启用 · 待核验", False
+    except Exception:
+        return "需管理员核验", False
+
+
 def user_command():
     return subprocess.list2cmdline(command()+["--ui"])
 

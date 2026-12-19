@@ -146,7 +146,9 @@ def handle(service, owner, body, session_id, auth_id, client_pid=None):
         return service.dispatch_session(owner, body, session_id, auth_id, client_pid)
 
 
-def run(folder, pipe=PIPE, *, migration=None):
+def run(folder, pipe=PIPE, *, migration=None, isolated=False):
+    if isolated and not pipe.startswith("LabConsole.Test."):
+        raise ValueError("隔离测试仅可使用测试管道")
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, handlers=[RotatingFileHandler(folder/"console.log", maxBytes=512*1024, backupCount=2, encoding="utf-8")])
@@ -157,7 +159,14 @@ def run(folder, pipe=PIPE, *, migration=None):
     from portable_console.monitor_service import MonitorService
     from portable_console.host_guard import HostGuard
     with HostGuard(folder,pipe):
-        service = MonitorService(folder, socket.gethostname(), migration=migration)
+        # Test hosts must never open an event stream on a real solver.
+        class EmptyScanner:
+            def scan(self):
+                return {}
+            def state(self, pid, created):
+                return "unknown"
+        service = MonitorService(folder, socket.gethostname(), migration=migration,
+                                 scanner=EmptyScanner() if isolated else None)
         try:
             ready = threading.Event()
             thread = threading.Thread(target=serve, args=(service, pipe, ready, handle, True, True), daemon=True)

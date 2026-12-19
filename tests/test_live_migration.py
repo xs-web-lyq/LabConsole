@@ -236,8 +236,11 @@ def test_invalid_marker_never_falls_back(tmp_path,value):
         live.active_key(tmp_path)
 
 
-@pytest.mark.parametrize("failure",["changed","not_ready","gate","none"])
+@pytest.mark.parametrize("failure",["changed","not_ready","gate","none","busy","busy_swap","busy_change"])
 def test_handover_and_failure_isolation(tmp_path,monkeypatch,failure):
+    from portable_console import legacy_boot
+    images = iter(["verified", "foreign" if failure=="busy_swap" else "verified"])
+    monkeypatch.setattr(legacy_boot,"verified_running_legacy",lambda *args:next(images))
     old,_=legacy(tmp_path)
     events=[]
     target=tmp_path/"runtime"/("e"*16)/"LabConsole.exe"
@@ -247,6 +250,8 @@ def test_handover_and_failure_isolation(tmp_path,monkeypatch,failure):
             handle.write(content)
     def probe(root,pipe=live.PIPE):
         if pipe==LEGACY:
+            if failure.startswith("busy"):
+                raise live.ProbeTimeout(pipe, True)
             return dict(version="2.5.11",device_id=old.meta["device_id"])
         if services:
             return services[0].dispatch_session(OWNER,dict(action="upgrade_status"),1,"auth")
@@ -257,7 +262,7 @@ def test_handover_and_failure_isolation(tmp_path,monkeypatch,failure):
             folder=live.ledger_dir(tmp_path,key)
             assert live.pending(folder)
             services.append(start(folder))
-            if failure=="changed":
+            if failure in ("changed","busy_change"):
                 old.start(OWNER,"C","Third",now=START)
             if failure=="not_ready":
                 services[0].imported_rows=0
@@ -276,13 +281,15 @@ def test_handover_and_failure_isolation(tmp_path,monkeypatch,failure):
     monkeypatch.setattr(live,"write_protected_file",write)
     monkeypatch.setattr(live,"_check_gate",gate)
     try:
-        if failure!="none":
+        if failure not in ("none", "busy"):
             with pytest.raises(ValueError):
                 live._handover(tmp_path)
             assert live.active_key(tmp_path) is None and events==["run"]
             assert not live.pending(services[0].folder)
         else:
-            assert live._handover(tmp_path)["rows"]==2
+            info=live._handover(tmp_path)
+            assert info["rows"]==2
+            assert (info.get("source_check")=="protected-legacy-task") == (failure=="busy")
             key=live.active_key(tmp_path)
             assert events==["run","login"] and services[0].folder==live.ledger_dir(tmp_path,key)
             old.start(OWNER,"C","LegacyExtra",now=START)
@@ -324,3 +331,60 @@ def test_regular_setup_cannot_reopen_old_db_after_activation(monkeypatch):
     seen=[]
     monkeypatch.setattr(live,"migrate",lambda:seen.append("live"))
     assert runtime.setup_host().name=="LabConsole.exe" and seen==["live"]
+
+
+@pytest.mark.parametrize("target",[LEGACY,live.PIPE])
+@pytest.mark.parametrize("code",[121,231,"timeout"])
+def test_busy_probe_retries_only_read_only_status(monkeypatch,tmp_path,target,code):
+    from agent import ipc
+    seen=[]
+    monkeypatch.setattr(live,"time",SimpleNamespace(sleep=lambda _:None))
+    def call(name,body,expected_server_root,timeout_ms):
+        assert name==target and expected_server_root==tmp_path/"runtime"
+        assert body=={"action":"upgrade_status"}
+        seen.append(timeout_ms)
+        if len(seen)==3:
+            return {"ready":True}
+        if code=="timeout":
+            raise TimeoutError()
+        error=OSError()
+        error.winerror=code
+        error.funcname="WaitNamedPipe"
+        raise error
+    monkeypatch.setattr(ipc,"call",call)
+    assert live._probe(tmp_path,target)=={"ready":True}
+    assert seen==[3000,9000,17000]
+
+
+@pytest.mark.parametrize("kind",["passive","legacy_unknown","read_timeout","access_denied","business"])
+def test_unknown_or_busy_never_implies_permission_to_replace_a_host(monkeypatch,tmp_path,kind):
+    from agent import ipc
+    from portable_console import legacy_boot
+    legacy(tmp_path)
+    seen=[]
+    monkeypatch.setattr(live,"_task_folder",lambda:(None,None))
+    monkeypatch.setattr(live,"_verify_login",lambda r:None)
+    monkeypatch.setattr(live,"_existing",lambda *a:None)
+    monkeypatch.setattr(live,"_install_image",lambda *a:pytest.fail("install"))
+    monkeypatch.setattr(live,"time",SimpleNamespace(sleep=lambda _:None))
+    def verify(*args):
+        assert kind=="legacy_unknown"
+        return None
+    monkeypatch.setattr(legacy_boot,"verified_running_legacy",verify)
+    def call(name,body,**kwargs):
+        if kind!="passive" and name==live.PIPE:
+            raise FileNotFoundError()
+        seen.append(name)
+        if kind=="access_denied":
+            raise PermissionError()
+        if kind=="business":
+            raise ipc.ServiceRequestError("denied",native_error=121)
+        e=OSError()
+        e.winerror=121
+        e.funcname="ReadFile" if kind=="read_timeout" else "WaitNamedPipe"
+        raise e
+    monkeypatch.setattr(ipc,"call",call)
+    with pytest.raises({"access_denied":PermissionError,"business":ipc.ServiceRequestError}.get(kind,live.ProbeTimeout)):
+        live._handover(tmp_path)
+    assert len(seen)==(1 if kind in ("business","access_denied") else 3)
+    assert not (tmp_path/"passive").exists() and live.active_key(tmp_path) is None

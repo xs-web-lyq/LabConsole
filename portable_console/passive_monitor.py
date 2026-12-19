@@ -30,7 +30,7 @@ from portable_console.fluent_events import FluentEventObserver, read_server_info
 
 
 _SOLVER_STATES = {"running", "paused", "stopped", "unknown"}
-_FLUENT = re.compile(r"(?:fluent|fl|fl\d{3,6}|fl_mpi\d*|cx\d*)\.exe", re.I)
+_FLUENT = re.compile(r"(?:fluent\d*|fl|fl\d{3,6}|fl_mpi\d*|cx\d*|cortex)\.exe", re.I)
 _MPI_WORKER = re.compile(r"fl_mpi\d*\.exe", re.I)
 _OBSERVATION_REASONS = frozenset({
     "connecting", "connected_state_unconfirmed", "event_stream_closed", "connect_timeout",
@@ -97,6 +97,8 @@ class PassiveScanner:
 
     def __init__(self):
         from portable_console.usage import ProcessScanner
+        from portable_console.progress_evidence import TranscriptReader
+        self.progress_sample = TranscriptReader().sample
         self._identity = ProcessScanner()
 
     def scan(self):
@@ -221,6 +223,9 @@ class PassiveMonitor:
         self._observers, self._streams = {}, {}
         self._known_keys, self._facts, self._trusted = set(), {}, {}
         self._last_reason, self._last_good, self._invalid_since = {}, {}, {}
+        self._samples = {}
+        self._progress_active = set()
+        self._observer_unknown = set()
         self._baseline_done, self._closed = False, False
         self._last_poll = float("-inf")
         self.last_error = None
@@ -362,7 +367,7 @@ class PassiveMonitor:
         # Python/Workbench parent. Unbound nested workers share their outer batch.
         for fact in controllers:
             bid=_identifier("batch",self.boot,*_key(fact))
-            if bid in self._assigned:
+            if bid in self._assigned or self._batches.get(bid,{}).get("registration_id"):
                 return fact
         return controllers[-1]
 
@@ -427,6 +432,9 @@ class PassiveMonitor:
 
     def _gap(self, row, reason):
         iid = row["instance_id"]
+        if reason != "existing_endpoint_unavailable":
+            self._samples.pop(iid, None)
+        self._progress_active.discard(iid)
         if self._last_reason.get(iid) == reason:
             return
         self._last_reason[iid] = reason
@@ -488,9 +496,39 @@ class PassiveMonitor:
             pass
         return False
 
+    def _progress(self, row, members):
+        # A single sample, a restart or a changed file cannot establish an interval.
+        from portable_console.progress_evidence import MAX_STEP
+        iid=row["instance_id"]
+        before=self._samples.pop(iid,None)
+        try:
+            sample=self.scanner.progress_sample(members,row["identity"])
+        except Exception:
+            sample=None
+        now=self.monotonic()
+        if sample:
+            self._samples[iid]=(now,sample)
+        if before and sample:
+            then,prev=before
+            if sample==prev and 0<=now-then<=MAX_STEP:
+                # Keep the last verified instant. A quiet poll adds no time.
+                self._samples[iid]=before
+                return iid in self._progress_active
+            if (0<now-then<=MAX_STEP and prev.identity==sample.identity and
+                    prev.size<sample.size<=prev.size+65536 and prev.point[0]==sample.point[0]
+                    and sample.point[1]>prev.point[1]):
+                self._progress_active.add(iid)
+                self._last_reason.pop(iid,None)
+                self._state(iid,"running","transcript_progress",source="transcript")
+                return True
+        return False
+
     def _ensure_observer(self, row, members):
         iid = row["instance_id"]
         if iid in self._observers:
+            if iid in self._observer_unknown and hasattr(self.scanner,"progress_sample"):
+                if not self._progress(row,members) and iid in self._progress_active:
+                    self._gap(row,"transcript_discontinued")
             return
         if len(self._observers) >= self.max_observers:
             self._gap(row, "observer_capacity_unavailable")
@@ -503,8 +541,13 @@ class PassiveMonitor:
                 if path:
                     break
         if not path:
+            if hasattr(self.scanner,"progress_sample") and self._progress(row,members):
+                return
             self._gap(row, "existing_endpoint_unavailable")
             return
+        self._samples.pop(iid,None)
+        if iid in self._progress_active:
+            self._gap(row,"switching_to_events")
         stream = self._stream(iid)
 
         def callback(notification):
@@ -609,6 +652,9 @@ class PassiveMonitor:
                     except Exception:
                         states.append("unknown")
                 if states and all(state == "gone" for state in states):
+                    self._samples.pop(iid,None)
+                    self._progress_active.discard(iid)
+                    self._observer_unknown.discard(iid)
                     row.update(closed=True, state="stopped", reason="process_exit")
                     self._put("instance_seen", row, closed=True)
                     self._state(iid, "stopped", "process_exit")
@@ -630,13 +676,24 @@ class PassiveMonitor:
                 continue
             if row.get("closed") and event["reason"] != "process_exit":
                 continue
-            if event["source"] == "observer" and event["state"] != "unknown":
+            if event["source"] in ("observer","transcript") and event["state"] != "unknown":
                 if not self._trusted.get(iid) or event["monotonic_ns"] < self._invalid_since.get(iid, -1):
                     continue
+            if event["source"]=="observer":
+                if event["state"]=="unknown":
+                    self._observer_unknown.add(iid)
+                else:
+                    self._observer_unknown.discard(iid)
+                self._samples.pop(iid,None)
+                self._progress_active.discard(iid)
+            if event["source"]=="transcript" and iid not in self._progress_active:
+                # The observer may have resumed during the file read.
+                continue
+            switched=(row.get("reason")=="transcript_progress" and event["source"]=="observer")
             row["state"], row["reason"] = event["state"], event["reason"]
-            if event["source"] == "observer" and event["state"] == "running":
+            if event["source"] in ("observer","transcript") and event["state"] == "running":
                 self._last_good[iid] = event["observed_at"]
-            self._put("solver_state", row, **{key: event[key] for key in
+            self._put("solver_state", row, evidence_changed=switched, **{key: event[key] for key in
                 ("state", "reason", "event", "observed_at", "monotonic_ns", "sequence", "observer_generation")})
 
     def drain_events(self):
@@ -665,6 +722,8 @@ class PassiveMonitor:
                 if now - self._last_poll < self.poll_interval:
                     return self.drain_events()
                 self._last_poll = now
+                # Establish the latest stream state before considering a log sample.
+                self._consume_raw()
                 self._pending_stops = stops
                 registrations = [registration] if isinstance(registration, dict) else list(registration or [])
                 facts = self.scanner.scan()
@@ -714,7 +773,7 @@ class PassiveMonitor:
                 self._put("batch_seen", row, batch_kind=row["batch_kind"])
                 for instance in self._instances.values():
                     if instance["batch_id"] == batch_id and instance.get("registration_id") in (None, registration_id):
-                        instance.update(registration_id=registration_id, reason="human_confirmed_batch")
+                        instance.update(registration_id=registration_id)
                         self._put("instance_seen", instance)
             return self.drain_events()
         except Exception:

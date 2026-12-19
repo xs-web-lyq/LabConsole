@@ -316,7 +316,12 @@ def call(name, body, expected_server_root=None, timeout_ms=5000):
             ov.hEvent = win32event.CreateEvent(None, True, False, None)
             try:
                 result = start(ov)
-                if win32event.WaitForSingleObject(ov.hEvent, timeout_ms) == 258:
+                # Migration status checks may retry. Share their time limit
+                # across pipe acquisition, sending, receiving and the ACK.
+                wait_ms = timeout_ms
+                if body == {"action": "upgrade_status"}:
+                    wait_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                if win32event.WaitForSingleObject(ov.hEvent, wait_ms) == 258:
                     _cancel_pending_io(handle, ov)
                     raise TimeoutError("本机客户端响应超时")
                 count = win32file.GetOverlappedResult(handle, ov, True)

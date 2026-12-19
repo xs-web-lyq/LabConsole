@@ -96,7 +96,11 @@ def test_history_compact_display_keeps_full_id_and_separate_solver_state(desktop
     key = "batch:"+"983ae57d"*8
     rows = [dict(batch_id=key, student="待核实归属", registration_id=None, state="running",
                  pending_review=True, automatic_seconds=587, manual_seconds=0)]
+    request=app.request
     def respond(body, done, *args, **kwargs):
+        # The real home page may refresh while the Tk dialog is being built.
+        if body["action"]=="list":
+            return request(body,done,*args,**kwargs)
         assert body["action"]=="solver_list"
         done(dict(batches=rows, registrations=[], controllers=[], total=len(rows)))
     monkeypatch.setattr(app,"request",respond)
@@ -277,3 +281,26 @@ def test_legacy_offline_and_bad_month_do_not_lock_or_fake_solver_reports(desktop
     click("使用登记")
     wait_for(root,lambda:app.connected and app.solver_mode)
     assert not app.awaiting_readback
+
+
+def test_retire_boot_button_does_not_migrate_or_restart(desktop, monkeypatch):
+    from types import SimpleNamespace
+    root, app, click, state, messages, actions = desktop
+    app.pipe = ui.live_migration.PIPE
+    requested = []
+    handle = SimpleNamespace(Close=lambda: requested.append("closed"))
+    monkeypatch.setattr(ui, "elevated", lambda args: requested.append(args) or handle)
+    monkeypatch.setattr(ui, "helper_exit_code", lambda h: 0)
+    monkeypatch.setattr(ui.autostart, "legacy_boot_status", lambda: ("需管理员核验", False))
+    def button():
+        click("开机自启动")
+        return next(w for w in widgets(root) if isinstance(w, ttk.Button)
+                    and w.cget("text") == "核验并禁用旧版自启")
+    button().invoke()
+    assert app.setup_running and app.boot_cleanup
+    app.disable_legacy_boot()
+    app.poll_setup()
+    assert requested == [["--disable-legacy-boot"], "closed"]
+    assert not app.setup_running and not app.boot_cleanup and not messages
+    monkeypatch.setattr(ui.autostart, "legacy_boot_status", lambda: ("已禁用", True))
+    assert button().instate(["disabled"])

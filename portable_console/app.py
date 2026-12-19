@@ -52,6 +52,9 @@ def compatible_backend(version):
         "2.6.4": ("2.6.0", "2.6.1", "2.6.2", "2.6.3"),
         "2.6.5": ("2.6.0", "2.6.1", "2.6.2", "2.6.3", "2.6.4"),
         "2.6.6": ("2.6.0", "2.6.1", "2.6.2", "2.6.3", "2.6.4", "2.6.5"),
+        "2.6.7": ("2.6.0", "2.6.1", "2.6.2", "2.6.3", "2.6.4", "2.6.5", "2.6.6"),
+        "2.6.9": tuple(f"2.6.{n}" for n in range(9)),
+        "2.6.8": ("2.6.0", "2.6.1", "2.6.2", "2.6.3", "2.6.4", "2.6.5", "2.6.6", "2.6.7"),
     }
     # 2.6 introduces a separate passive accounting protocol. Older backends are
     # readable for historical reports but must not be treated as this service.
@@ -321,7 +324,7 @@ class ConsoleApp(LedgerApp):
         view = open_solver_usage(self)
         view.tabs.select(view.batch_tab)
         if view is previous:
-            view.refresh(reset=True)
+            view.all_batches()
 
     def _reports_ready(self):
         if self.connected:
@@ -481,7 +484,7 @@ class ConsoleApp(LedgerApp):
         body = tk.Frame(dialog, bg=BG, padx=24, pady=22)
         body.pack(fill="both", expand=True)
         tk.Label(body, text="开机自启动", bg=BG, fg=INK, font=(FONT,17,"bold")).pack(anchor="w")
-        tk.Label(body, text="后台服务负责计时和月底月报；登记窗口在登录后自动弹出，提醒学生登记。", bg=BG, fg=MUTED, font=(FONT,9), wraplength=500, justify="left").pack(anchor="w", pady=(4,14))
+        tk.Label(body, text="开机任务负责统计。登录启动项控制登记窗口是否自动弹出。", bg=BG, fg=MUTED, font=(FONT,9), wraplength=500, justify="left").pack(anchor="w", pady=(4,14))
 
         def section(title, state, ok):
             box = tk.Frame(body, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1, padx=16, pady=14)
@@ -496,11 +499,24 @@ class ConsoleApp(LedgerApp):
         boot_label, boot_enabled = autostart.boot_status()
         boot_label += " · 已连接" if self.connected else " · 未连接"
         box = section("后台服务 · 开机自动运行", boot_label, boot_enabled and self.connected)
-        tk.Label(box, text="以 SYSTEM 身份在 Windows 开机约 15 秒后启动（计划任务 LabConsolePortable），无需任何人登录；同时为所有账号开启登录后弹出登记窗口。需要管理员确认一次。", bg=SURFACE, fg=MUTED, font=(FONT,9), wraplength=470, justify="left").pack(anchor="w", pady=(8,10))
+        migrated = self.pipe == live_migration.PIPE
+        task_name = live_migration.TASK if migrated else autostart.MACHINE_NAME
+        tk.Label(box, text=f"计划任务 {task_name} 在开机后自动运行，无需登录。", bg=SURFACE, fg=MUTED, font=(FONT,9), wraplength=470, justify="left").pack(anchor="w", pady=(8,10))
         def configure():
             dialog.destroy()
             self.setup()
         ttk.Button(box, text="修复 / 更新旁路后台（需管理员）", style="Primary.TButton", command=configure).pack(anchor="w")
+
+        if migrated:
+            label, complete = autostart.legacy_boot_status()
+            box = section("旧版后台 · LabConsolePortable", label, complete)
+            tk.Label(box, text="仅禁用已核实的 2.5 系列开机任务。保留当前进程和账本，不影响登录窗口。",
+                     bg=SURFACE, fg=MUTED, font=(FONT,9), wraplength=470, justify="left").pack(anchor="w", pady=(6,8))
+            def retire():
+                dialog.destroy()
+                self.disable_legacy_boot()
+            ttk.Button(box, text="核验并禁用旧版自启", command=retire,
+                       state="disabled" if complete or self.setup_running else "normal").pack(anchor="w")
 
         user_ok = info["machine_enabled"] or info["user"]
         box = section("登录后自动打开登记窗口", "已开启" if user_ok else "未开启", user_ok)
@@ -631,7 +647,7 @@ class ConsoleApp(LedgerApp):
                 repairable = transport_error and not isinstance(exc, (PermissionError, TimeoutError)) and code in (2, 3, 53)
                 if isinstance(exc,ValueError):
                     error=str(exc)
-                elif isinstance(exc,TimeoutError):
+                elif isinstance(exc,TimeoutError) or code in (121, 231):
                     error="本机服务响应超时，正在重新读取状态。"
                 elif isinstance(exc,PermissionError):
                     error="本机服务权限检查失败："+str(exc)+"。请点击左侧“修复 / 更新服务”。"
@@ -687,7 +703,11 @@ class ConsoleApp(LedgerApp):
             self.archiveable = set(data.get("finishable_ids", ())) if self.solver_mode else set()
             self.end_button.configure(text="结束并归档" if self.solver_mode else "结束旧版登记")
             if self.solver_mode:
-                self.list_note.set("仅主记录 · 更多记录及已归档记录见历史与报表" if data.get("has_more") else "仅主记录 · 已归档任务可继续按原人计时")
+                counts=data.get("observation")
+                if counts:
+                    self.list_note.set(f"后台 {self.backend_version}    求解中 {counts['running']}    状态待核实 {counts['unknown']}    未归属 {counts['unassigned']}（未退出 {counts['active_unassigned']}）")
+                else:
+                    self.list_note.set(f"后台 {self.backend_version} · 使用「修复 / 更新服务」启用观测诊断")
             else:
                 self.list_note.set(f"旧口径 · 已隐藏 {hidden} 条已结束记录" if hidden else "旧口径记录 · 纯求解统计需旁路后台")
             if hidden or self.solver_mode:
@@ -714,7 +734,7 @@ class ConsoleApp(LedgerApp):
         self.request({"action":"list"}, display)
 
     def tick(self):
-        if not self.polling:
+        if not self.polling and not self.setup_running:
             self.refresh()
         self.root.after(30000, self.tick)
 
@@ -911,6 +931,23 @@ class ConsoleApp(LedgerApp):
         threading.Thread(target=worker, daemon=True).start()
         dialog.after(150, poll)
 
+    def disable_legacy_boot(self):
+        if self.setup_running or self.mutating or self.pending_mutation is not None:
+            self.status.set("请等待当前操作完成。")
+            return
+        if self.pipe != live_migration.PIPE:
+            self.status.set("请先完成运行中迁移。")
+            return
+        try:
+            self.setup_handle = elevated(["--disable-legacy-boot"])
+        except Exception as exc:
+            messagebox.showwarning("旧版自启未处理", str(exc), parent=self.root)
+            return
+        self.setup_running = self.boot_cleanup = True
+        self.status.set("正在核验旧版开机任务，现有后台继续运行…")
+        self.update_action_state()
+        self.root.after(500, self.poll_setup)
+
     def migrate_live(self):
         if self.setup_running or self.mutating or self.pending_mutation is not None:
             self.status.set("请先等待本次登记或后台操作完成。")
@@ -919,6 +956,7 @@ class ConsoleApp(LedgerApp):
                 "请让所有人暂停在旧控制台登记，迁移成功后只使用新版。旧窗口后续改动不会自动合并。\n\n"
                 "系统将复制并核对旧账本，旧登记移入归档。已核实的任务继续按原人统计，未知时段待核实。"
                 "只清理可确认属于本工具的旧启动拦截。\n\n"
+                "迁移成功后将核验并禁用旧版后台的开机任务。\n"
                 "不关闭 Fluent、Python、Workbench 或旧后台。是否开始迁移？"),parent=self.root):
             return
         try:
@@ -926,7 +964,7 @@ class ConsoleApp(LedgerApp):
             self.live_setup=True
             self.setup_auto=False
             self.update_action_state()
-            self.status.set("正在核对旧登记并准备独立统计后台，计算可以继续…")
+            self.status.set("正在核对登记并准备统计后台。后台繁忙时会自动重试，请勿重复迁移，计算可以继续。")
             self.setup_handle=elevated(["--migrate-live"])
             self.root.after(500,self.poll_setup)
         except Exception as exc:
@@ -971,6 +1009,12 @@ class ConsoleApp(LedgerApp):
         self.setup_handle.Close()
         self.setup_handle=None
         self.setup_running=False
+        if getattr(self, "boot_cleanup", False):
+            self.boot_cleanup = False
+            self.status.set("旧版自启核验完成，现有后台未重启。" if not code else
+                            "旧版自启待核实，请查看管理员窗口的提示。")
+            self.update_action_state()
+            return
         if getattr(self,"live_setup",False):
             self.live_setup=False
             if live_migration.active_key():

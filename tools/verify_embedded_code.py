@@ -51,7 +51,8 @@ pyz = archive.open_embedded_archive(pyz_names[0])
 results = []
 for name in ("agent.ipc", "portable_console.usage", "portable_console.service", "portable_console.process_group",
              "portable_console.monitor_service", "portable_console.solver_ledger", "portable_console.passive_monitor",
-             "portable_console.live_migration",
+             "portable_console.progress_evidence", "portable_console.report_interactions",
+             "portable_console.live_migration", "portable_console.legacy_boot", "portable_console.autostart",
              "portable_console.host_guard", "portable_console.solver_usage_dialog", "portable_console.usage_widgets",
              "portable_console.platform",
              "portable_console.runtime", "portable_console.gate", "portable_console.settings", "portable_console.fluent_events",

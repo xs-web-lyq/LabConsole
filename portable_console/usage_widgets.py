@@ -172,7 +172,63 @@ def table(parent, columns, *, indicators=False):
             bar.set(first, last)
         tree.configure(**{axis+"scrollcommand":toggle})
     tree.blank = label(tree, "", size=10, color=MUTED, justify="center")
+    tree.sort_key = None
+    tree.reverse = False
+    tree.titles = {key:title for key,title,_ in columns}
+    tree.hidden_rows = []
+    tree.query = tk.StringVar(master=tree)
+    for key in tree.titles:
+        tree.heading(key,command=lambda k=key:order_table(tree,k))
+    tree.query.trace_add("write",lambda *_:order_table(tree))
     return tree
+
+
+def search(parent, tree, width=14):
+    label(parent,"本页搜索",size=9,color=MUTED).pack(side="left",padx=(0,6))
+    field=ttk.Entry(parent,textvariable=tree.query,width=width,style="Ledger.TEntry")
+    field.pack(side="left",padx=(0,8))
+    field.bind("<Escape>",lambda _:tree.query.set(""))
+    return field
+
+
+def reset_table(tree):
+    tree.delete(*tree.get_children(),*tree.hidden_rows)
+    tree.hidden_rows.clear()
+
+
+def order_table(tree,column=None):
+    if column is not None:
+        tree.reverse=not tree.reverse if tree.sort_key==column else False
+        tree.sort_key=column
+        for key,title in tree.titles.items():
+            tree.heading(key,text=title+((" ↓" if tree.reverse else " ↑") if key==column else ""))
+    rows=[*tree.get_children(),*tree.hidden_rows]
+    if not rows:
+        return
+    query=tree.query.get().strip().casefold()
+    def matches(i):
+        return not query or query in " ".join([i,str(tree.item(i,"text")),*map(str,tree.item(i,"values"))]).casefold()
+    def value(i):
+        raw=str(tree.item(i,"text") if tree.sort_key=="#0" else tree.set(i,tree.sort_key))
+        try:
+            if raw.count(":")==2 and " " not in raw:
+                h,m,s=map(int,raw.split(":"))
+                return (0,h*3600+m*60+s)
+            return (0,float(raw))
+        except ValueError:
+            return (1,raw.casefold())
+    if tree.sort_key:
+        rows.sort(key=value,reverse=tree.reverse)
+    shown=[i for i in rows if matches(i)]
+    visible=set(shown)
+    tree.hidden_rows=[i for i in rows if i not in visible]
+    for i in tree.selection():
+        if i not in visible:
+            tree.selection_remove(i)
+    tree.set_children("",*shown)
+    for index,i in enumerate(shown):
+        tree.item(i,tags=row_tags(index))
+    empty(tree,None if shown else "本页没有匹配结果，请修改搜索条件")
 
 
 def empty(tree, text=None):
@@ -190,6 +246,7 @@ def row_tags(index):
 def state_indicator(tree, state):
     text, foreground, background = {
         "running": ("求解中", "#047857", "#daf7ec"),
+        "present": ("已发现", "#a25c06", "#fff0d6"),
         "paused": ("已暂停", "#a25c06", "#fff0d6"),
         "stopped": ("已停止", "#596c83", "#e8eef5"),
         "starting": ("准备中", BLUE, PALE),
